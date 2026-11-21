@@ -48,3 +48,4 @@ lab/**/*.dll
 *.log
 logs/
 docker-compose.override.yml
+ci_dump.txt
