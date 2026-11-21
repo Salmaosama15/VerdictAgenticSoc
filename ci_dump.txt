@@ -1,0 +1,54 @@
+=== git log ===
+f1737b5 ci: drop gitleaks step
+40778bc fix: smoke test passes ruff
+8d57000 docs: add README, license, codeowners, seminar
+3875a68 chore: initial project skeleton
+686f7d3 Initial commit
+
+=== workflows ===
+total 5
+drwxr-xr-x 1 HP 197121   0 Nov 21 01:25 ./
+drwxr-xr-x 1 HP 197121   0 Nov 21 00:33 ../
+-rw-r--r-- 1 HP 197121 425 Nov 21 01:25 ci.yml
+
+----- .github/workflows/ci.yml -----
+name: CI
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check src tests
+      - run: pytest -q
+
+=== requirements.txt ===
+pydantic
+
+=== requirements-dev.txt ===
+pytest
+ruff
+
+=== ruff / pytest config ===
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+
+=== tests ===
+tests/test_smoke.py
+
+=== versions ===
+Python 3.13.14
+pip 25.3 from C:\Users\HP\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\site-packages\pip (python 3.13)
