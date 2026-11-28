@@ -1,0 +1,67 @@
+import json
+import os
+import re
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from verdict.common.scrub import scrub
+
+load_dotenv()
+
+PRESETS = {
+    "deepseek": {"base_url": "https://api.deepseek.com", "model": "deepseek-chat", "key_env": "DEEPSEEK_API_KEY"},
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "deepseek/deepseek-chat", "key_env": "OPENROUTER_API_KEY"},
+    "ollama": {"base_url": "http://localhost:11434/v1", "model": "qwen3:4b", "key_env": None},
+    "vllm": {"base_url": "http://localhost:8000/v1", "model": "Qwen/Qwen3-8B", "key_env": None},
+}
+LOCAL_PROVIDERS = ("ollama", "vllm")
+
+
+class LLMClient:
+    """Provider-agnostic client. Switch models with env vars only."""
+
+    def __init__(self):
+        self.provider = os.getenv("LLM_PROVIDER", "openrouter")
+        if self.provider not in PRESETS:
+            raise RuntimeError(f"Unknown LLM_PROVIDER '{self.provider}'. Use one of {list(PRESETS)}")
+        preset = PRESETS[self.provider]
+        self.model = os.getenv("LLM_MODEL", preset["model"])
+        base_url = os.getenv("LLM_BASE_URL", preset["base_url"])
+        key = os.getenv(preset["key_env"]) if preset["key_env"] else "not-needed"
+        if not key:
+            raise RuntimeError(f"Missing {preset['key_env']} in .env")
+        self.client = OpenAI(api_key=key, base_url=base_url, timeout=60)
+        self.external = self.provider not in LOCAL_PROVIDERS
+
+    def chat_json(self, system: str, user: str, retries: int = 2) -> dict:
+        if self.external:  # scrub only when data leaves the machine
+            system, user = scrub(system), scrub(user)
+        last_err = None
+        for _ in range(retries + 1):
+            kwargs = dict(
+                model=self.model,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+                temperature=0.1,
+            )
+            if os.getenv("LLM_JSON_MODE", "1") == "1":
+                kwargs["response_format"] = {"type": "json_object"}  # prompt must contain the word JSON
+            resp = self.client.chat.completions.create(**kwargs)
+            try:
+                return self._parse(resp.choices[0].message.content)
+            except ValueError as e:
+                last_err = e
+                user += "\n\nYour last reply was not valid JSON. Return ONLY one JSON object."
+        raise RuntimeError(f"LLM returned invalid JSON after retries: {last_err}")
+
+    @staticmethod
+    def _parse(text: str) -> dict:
+        text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+        text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(str(e))
+
+        
