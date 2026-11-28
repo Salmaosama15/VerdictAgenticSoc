@@ -39,12 +39,12 @@ class LLMClient:
             system, user = scrub(system), scrub(user)
         last_err = None
         for _ in range(retries + 1):
-            kwargs = dict(
-                model=self.model,
-                messages=[{"role": "system", "content": system},
-                          {"role": "user", "content": user}],
-                temperature=0.1,
-            )
+            kwargs = {
+                "model": self.model,
+                "messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": user}],
+                "temperature": 0.1,
+            }
             if os.getenv("LLM_JSON_MODE", "1") == "1":
                 kwargs["response_format"] = {"type": "json_object"}  # prompt must contain the word JSON
             resp = self.client.chat.completions.create(**kwargs)
@@ -57,8 +57,8 @@ class LLMClient:
 
     @staticmethod
     def _parse(text: str) -> dict:
-        text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
-        text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+        text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+        text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
