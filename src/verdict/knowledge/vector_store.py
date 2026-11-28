@@ -21,9 +21,11 @@ class VectorStore:
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
         for i in range(0, len(ids), batch):
-            collection.upsert(ids=ids[i:i + batch],
-                              documents=documents[i:i + batch],
-                              metadatas=metadatas[i:i + batch])
+            collection.upsert(
+                ids=ids[i : i + batch],
+                documents=documents[i : i + batch],
+                metadatas=metadatas[i : i + batch],
+            )
 
     @staticmethod
     def query(collection, text: str, k: int) -> dict[str, str]:
@@ -33,11 +35,23 @@ class VectorStore:
         res = collection.query(query_texts=[text], n_results=min(k, collection.count()))
         return dict(zip(res["ids"][0], res["documents"][0]))
 
-    def add_feedback(self, incident_id: str, summary: str, ttps: list[str],
-                     analyst_verdict: str, analyst_note: str = "") -> None:
+    def add_feedback(
+        self,
+        incident_id: str,
+        summary: str,
+        ttps: list[str],
+        analyst_verdict: str,
+        analyst_note: str = "",
+    ) -> None:
         """analyst_verdict: 'true_positive' | 'false_positive' | 'partial'. Called by the feedback handler."""
-        doc = (f"Past incident {incident_id}: {summary}\n"
-               f"TTPs: {', '.join(ttps)}\n"
-               f"Analyst verdict: {analyst_verdict}\nNote: {analyst_note}")
-        self.upsert(self.shared, [f"FB:{incident_id}"], [doc],
-                    [{"verdict": analyst_verdict, "ts": int(time.time())}])
+        doc = (
+            f"Past incident {incident_id}: {summary}\n"
+            f"TTPs: {', '.join(ttps)}\n"
+            f"Analyst verdict: {analyst_verdict}\nNote: {analyst_note}"
+        )
+        self.upsert(
+            self.shared,
+            [f"FB:{incident_id}"],
+            [doc],
+            [{"verdict": analyst_verdict, "ts": int(time.time())}],
+        )

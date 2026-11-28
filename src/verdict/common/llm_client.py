@@ -10,8 +10,16 @@ from verdict.common.scrub import scrub
 load_dotenv()
 
 PRESETS = {
-    "deepseek": {"base_url": "https://api.deepseek.com", "model": "deepseek-chat", "key_env": "DEEPSEEK_API_KEY"},
-    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "deepseek/deepseek-chat", "key_env": "OPENROUTER_API_KEY"},
+    "deepseek": {
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-chat",
+        "key_env": "DEEPSEEK_API_KEY",
+    },
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "deepseek/deepseek-chat",
+        "key_env": "OPENROUTER_API_KEY",
+    },
     "ollama": {"base_url": "http://localhost:11434/v1", "model": "qwen3:4b", "key_env": None},
     "vllm": {"base_url": "http://localhost:8000/v1", "model": "Qwen/Qwen3-8B", "key_env": None},
 }
@@ -24,7 +32,9 @@ class LLMClient:
     def __init__(self):
         self.provider = os.getenv("LLM_PROVIDER", "openrouter")
         if self.provider not in PRESETS:
-            raise RuntimeError(f"Unknown LLM_PROVIDER '{self.provider}'. Use one of {list(PRESETS)}")
+            raise RuntimeError(
+                f"Unknown LLM_PROVIDER '{self.provider}'. Use one of {list(PRESETS)}"
+            )
         preset = PRESETS[self.provider]
         self.model = os.getenv("LLM_MODEL", preset["model"])
         base_url = os.getenv("LLM_BASE_URL", preset["base_url"])
@@ -41,12 +51,16 @@ class LLMClient:
         for _ in range(retries + 1):
             kwargs = {
                 "model": self.model,
-                "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": user}],
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
                 "temperature": 0.1,
             }
             if os.getenv("LLM_JSON_MODE", "1") == "1":
-                kwargs["response_format"] = {"type": "json_object"}  # prompt must contain the word JSON
+                kwargs["response_format"] = {
+                    "type": "json_object"
+                }  # prompt must contain the word JSON
             resp = self.client.chat.completions.create(**kwargs)
             try:
                 return self._parse(resp.choices[0].message.content)
@@ -63,5 +77,3 @@ class LLMClient:
             return json.loads(text)
         except json.JSONDecodeError as e:
             raise ValueError(str(e))
-
-        

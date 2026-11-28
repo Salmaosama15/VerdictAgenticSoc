@@ -17,10 +17,10 @@ class ExplainedIncident(BaseModel):
     attack_stage: str = "unknown"
     likely_benign: bool = False
     confidence: float = Field(0.0, ge=0, le=1)
-    ttp_hints: list[TTPHint] = []          # hints only; the profiler re-verifies them
-    missing_evidence: list[str] = []       # input for adaptive evidence collection
-    context_refs: list[str] = []           # e.g. MITRE:T1059.001, LAB:lab.md:3, FB:INC-7
-    validation_notes: list[str] = []       # what we dropped as ungrounded
+    ttp_hints: list[TTPHint] = []  # hints only; the profiler re-verifies them
+    missing_evidence: list[str] = []  # input for adaptive evidence collection
+    context_refs: list[str] = []  # e.g. MITRE:T1059.001, LAB:lab.md:3, FB:INC-7
+    validation_notes: list[str] = []  # what we dropped as ungrounded
 
 
 SYSTEM = """You are a SOC analyst assistant. Explain one grouped security incident using ONLY the events and context provided.
@@ -34,9 +34,22 @@ Reply with one JSON object and nothing else:
  "ttp_hints": [{"technique_id": str, "justification": str, "evidence_event_ids": [str]}],
  "missing_evidence": [str]}"""
 
-TEXT_KEYS = ("commandLine", "image", "parentImage", "parentCommandLine", "targetFilename",
-             "targetObject", "description", "signature", "src_ip", "srcip", "dest_ip",
-             "dstip", "dest_port", "dstport")
+TEXT_KEYS = (
+    "commandLine",
+    "image",
+    "parentImage",
+    "parentCommandLine",
+    "targetFilename",
+    "targetObject",
+    "description",
+    "signature",
+    "src_ip",
+    "srcip",
+    "dest_ip",
+    "dstip",
+    "dest_port",
+    "dstport",
+)
 
 
 def _find(obj, key: str):
@@ -77,10 +90,16 @@ class Enricher:
         self.store = store or VectorStore()
         self.llm = llm  # created lazily so tests and retrieval work without an API key
 
-    def retrieve(self, incident: Incident, k_mitre: int = 6, k_lab: int = 3, k_fb: int = 3) -> dict[str, str]:
+    def retrieve(
+        self, incident: Incident, k_mitre: int = 6, k_lab: int = 3, k_fb: int = 3
+    ) -> dict[str, str]:
         query = "\n".join(event_text(e) for e in incident.events[:25])[:3000]
         ctx: dict[str, str] = {}
-        for col, k in ((self.store.mitre, k_mitre), (self.store.lab, k_lab), (self.store.shared, k_fb)):
+        for col, k in (
+            (self.store.mitre, k_mitre),
+            (self.store.lab, k_lab),
+            (self.store.shared, k_fb),
+        ):
             ctx.update(self.store.query(col, query, k))
         return ctx
 
@@ -89,9 +108,14 @@ class Enricher:
         ctx = self.retrieve(incident)
         events = incident.events[:40]
         ids = {f"E{i + 1}": e for i, e in enumerate(events)}
-        events_txt = "\n".join(f"[{eid}] {e.ts.isoformat()} {event_text(e)}" for eid, e in ids.items())
+        events_txt = "\n".join(
+            f"[{eid}] {e.ts.isoformat()} {event_text(e)}" for eid, e in ids.items()
+        )
         ctx_txt = "\n\n".join(f"<{cid}>\n{txt[:900]}" for cid, txt in ctx.items())
-        out = llm.chat_json(SYSTEM, f"INCIDENT {incident.incident_id}\n\nEVENTS:\n{events_txt}\n\nCONTEXT:\n{ctx_txt}")
+        out = llm.chat_json(
+            SYSTEM,
+            f"INCIDENT {incident.incident_id}\n\nEVENTS:\n{events_txt}\n\nCONTEXT:\n{ctx_txt}",
+        )
 
         notes, hints = [], []
         for h in out.get("ttp_hints") or []:
@@ -102,8 +126,13 @@ class Enricher:
             elif not evidence:
                 notes.append(f"Dropped {tid}: no valid event ids")
             else:
-                hints.append(TTPHint(technique_id=tid, justification=str(h.get("justification", "")),
-                                     evidence_event_ids=evidence))
+                hints.append(
+                    TTPHint(
+                        technique_id=tid,
+                        justification=str(h.get("justification", "")),
+                        evidence_event_ids=evidence,
+                    )
+                )
         try:
             confidence = min(max(float(out.get("confidence", 0.0)), 0.0), 1.0)
         except (TypeError, ValueError):
