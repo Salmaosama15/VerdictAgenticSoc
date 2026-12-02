@@ -1,0 +1,53 @@
+# field_map.yaml
+# Maps raw Wazuh/Suricata field paths (dotted notation) to NormalizedEvent
+# attribute names, per source_type. Paths are looked up with a safe
+# dotted-path getter that returns None on any missing key.
+#
+# source_type is decided in preprocessor.classify_source(), using:
+#   - data.win.system.providerName  (Sysmon vs Windows Security)
+#   - data.win.system.eventID
+#   - location / decoder.name (Suricata, PowerShell)
+#
+# Edit this file to adjust field locations without touching code.
+
+wazuh_sysmon:
+  process_name: data.win.eventdata.image
+  process_id: data.win.eventdata.processId
+  parent_process_name: data.win.eventdata.parentImage
+  parent_process_id: data.win.eventdata.parentProcessId
+  command_line: data.win.eventdata.commandLine
+  user: data.win.eventdata.user
+  event_id_field: data.win.system.eventID
+
+wazuh_security:
+  # Security 4688 (process create): processId field is often the PARENT
+  # (the logging agent), the new process id may appear as newProcessId.
+  process_name: data.win.eventdata.newProcessName
+  process_id: data.win.eventdata.newProcessId
+  parent_process_name: data.win.eventdata.parentProcessName
+  parent_process_id: data.win.eventdata.processId
+  command_line: data.win.eventdata.commandLine
+  user: data.win.eventdata.subjectUserName
+  event_id_field: data.win.system.eventID
+
+wazuh_powershell:
+  command_line: data.win.eventdata.scriptBlockText
+  user: data.win.eventdata.user
+  process_id: data.win.eventdata.processId
+  event_id_field: data.win.system.eventID
+
+suricata:
+  src_ip: data.src_ip
+  src_port: data.src_port
+  dest_ip: data.dest_ip
+  dest_port: data.dest_port
+  protocol: data.proto
+  event_kind_field: data.event_type
+
+common:
+  host: agent.name
+  timestamp: timestamp
+  rule_id: rule.id
+  rule_description: rule.description
+  rule_level: rule.level
+  mitre_ids: rule.mitre.id
