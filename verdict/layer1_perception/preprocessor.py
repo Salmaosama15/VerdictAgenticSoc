@@ -24,6 +24,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +56,7 @@ ORPHAN_ATTACH_SECONDS = 10       # events with no process id attach to the neare
 ORPHAN_RUN_GAP_SECONDS = 30      # leftover process-less events on a host group together if this close
 GENERIC_USERS = {"system", "network service", "local service", "anonymous logon"}
 # Parents that spawn unrelated things (siblings). Linking a child to one of these would
-# merge unrelated process trees (e.g. GHOSTS + the attack) into one group, so we do not.
+# merge unrelated process trees (e.g. benign automation + the attack) into one group, so we do not.
 GENERIC_PARENTS = {
     "explorer.exe", "services.exe", "svchost.exe", "wininit.exe", "winlogon.exe",
     "userinit.exe", "smss.exe", "csrss.exe", "lsass.exe", "system", "taskhostw.exe",
@@ -65,6 +66,7 @@ GENERIC_PARENTS = {
 THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_FIELD_MAP = THIS_DIR / "field_map.yaml"
 DEFAULT_NOISE_RULES = THIS_DIR / "noise_rules.yaml"
+DEFAULT_BASELINE = THIS_DIR / "benign_baseline_fingerprints.json"
 
 
 # ---------------------------------------------------------------------------
@@ -468,16 +470,93 @@ def _suricata_internal_known_port(ev: NormalizedEvent, params: Dict[str, Any]) -
            not _is_external_ip(ev.dest_ip) and not _is_external_ip(ev.src_ip)
 
 
-def _ghosts_lineage(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
-    """True if the event belongs to a process that is, or descends from, a GHOSTS process.
+def _allowlisted_lineage(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """True if the event belongs to a process that is, or descends from, an allowlisted
+    benign automation tool (the tool names live only in noise_rules.yaml, never in output).
     The flag is computed once per run by _mark_lineage() inside apply_noise_rules()."""
     return bool(getattr(ev, "_lineage_noise", False))
+
+
+# ---------------------------------------------------------------------------
+# Baseline fingerprints (behaviour seen in an attack-free run)
+# ---------------------------------------------------------------------------
+
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _norm_cmd(cmd: Optional[str]) -> str:
+    """Lower-case, collapse spaces, blank out values that change every run (GUIDs, hex, long numbers)."""
+    c = re.sub(r"\s+", " ", (cmd or "").lower()).strip()
+    c = _GUID_RE.sub("<guid>", c)
+    c = re.sub(r"\b0x[0-9a-f]+\b", "<hex>", c)
+    return re.sub(r"\d{4,}", "<n>", c)
+
+
+def process_fingerprint(ev: NormalizedEvent) -> Optional[str]:
+    """
+    "What ran": program file name + normalised command line. Deliberately NOT included:
+    pid, timestamps, user, and the PARENT process (the same command is the same behaviour
+    whatever started it). Returns None for events with no meaningful fingerprint
+    (only process starts are fingerprinted).
+    """
+    if ev.event_kind != "process_create" or not ev.process_name:
+        return None
+    base = ev.process_name.replace("\\", "/").split("/")[-1].lower()
+    return f"proc|{base}|{_norm_cmd(ev.command_line)}"
+
+
+def build_baseline_fingerprints(events: List[NormalizedEvent]) -> Dict[str, int]:
+    """Count the fingerprints seen in an attack-free run."""
+    counts: Dict[str, int] = {}
+    for ev in events:
+        fp = process_fingerprint(ev)
+        if fp:
+            counts[fp] = counts.get(fp, 0) + 1
+    return counts
+
+
+_BASELINE_CACHE: Dict[str, Dict[str, int]] = {}
+
+
+def load_baseline(path: Path = DEFAULT_BASELINE) -> Dict[str, int]:
+    """fingerprint -> count. Missing file -> {} (the rule then does nothing)."""
+    key = str(path)
+    if key not in _BASELINE_CACHE:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                _BASELINE_CACHE[key] = json.load(f).get("fingerprints", {})
+        except FileNotFoundError:
+            logger.warning("Baseline file not found (%s); baseline rule disabled.", path)
+            _BASELINE_CACHE[key] = {}
+    return _BASELINE_CACHE[key]
+
+
+def _matches_baseline_fingerprint(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """
+    True if this process start has exactly the same program + command line as one seen
+    in the attack-free baseline run. High-severity alerts are never flagged
+    (params.never_flag_level, default 10), the same rule noise.py uses.
+    params: baseline_file (name inside this folder), min_count (default 1),
+            fingerprints (optional inline dict/list, used by tests).
+    """
+    if ev.rule_level is not None and ev.rule_level >= params.get("never_flag_level", 10):
+        return False
+    fp = process_fingerprint(ev)
+    if fp is None:
+        return False
+    inline = params.get("fingerprints")
+    if inline is not None:
+        known = {k: 1 for k in inline} if not isinstance(inline, dict) else inline
+    else:
+        known = load_baseline(THIS_DIR / params.get("baseline_file", DEFAULT_BASELINE.name))
+    return known.get(fp, 0) >= params.get("min_count", 1)
 
 
 NOISE_MATCHERS = {
     "suricata_event_type_is": _suricata_event_type_is,
     "suricata_internal_known_port": _suricata_internal_known_port,
-    "ghosts_lineage": _ghosts_lineage,
+    "allowlisted_lineage": _allowlisted_lineage,
+    "matches_baseline_fingerprint": _matches_baseline_fingerprint,
 }
 
 
@@ -590,7 +669,7 @@ def apply_noise_rules(
 
     lineage_markers: List[str] = []
     for rule in rules:
-        if rule.get("match") == "ghosts_lineage":
+        if rule.get("match") == "allowlisted_lineage":
             lineage_markers.extend(rule.get("params", {}).get("markers", []))
     if lineage_markers:
         _mark_lineage(events, lineage_markers)

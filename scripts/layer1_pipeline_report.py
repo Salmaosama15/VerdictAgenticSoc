@@ -7,7 +7,10 @@ report, plus dumps the full results to JSON files you can open and
 inspect by hand.
 
 USAGE (from the repo root, with your venv active):
-    python scripts\\layer1_pipeline_report.py fixtures\\apt29-run\\sanitized\\events.jsonl
+    python scripts\\layer1_pipeline_report.py fixtures\\apt29-run\\sanitized\\events.jsonl [output-folder]
+
+If [output-folder] is given, the two result files are written there (created if
+needed); otherwise they are written next to the input file.
 
 WHAT IT PRODUCES:
     1. A printed report: protection check (hard vs soft), counts, noise %,
@@ -57,8 +60,8 @@ def short_list(items, n=10):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: python scripts/layer1_pipeline_report.py <path-to-events.jsonl>")
+    if len(sys.argv) not in (2, 3):
+        print("Usage: python scripts/layer1_pipeline_report.py <path-to-events.jsonl> [output-folder]")
         sys.exit(1)
 
     events_path = Path(sys.argv[1])
@@ -166,7 +169,7 @@ def main():
     print(f"  flagged as noise                      : {ghosts_flagged}")
     print(f"  NOT flagged                           : {len(ghosts_events) - ghosts_flagged}")
     print(f"Total flagged by lineage rule (incl. descendants): "
-          f"{sum(1 for e in noise_events if (e.noise_reason or '').startswith('ghosts'))}")
+          f"{sum(1 for e in noise_events if (e.noise_reason or '').startswith('benign-automation'))}")
 
     # --- Grouping -------------------------------------------------------------
     groups_time = group_events(normalized, noise_events, mode="time")
@@ -212,8 +215,10 @@ def main():
         if len(seen_kinds) >= 10:
             break
 
-    norm_out = events_path.with_name(events_path.stem + ".normalized.json")
-    groups_out = events_path.with_name(events_path.stem + ".groups.json")
+    out_dir = Path(sys.argv[2]) if len(sys.argv) == 3 else events_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    norm_out = out_dir / (events_path.stem + ".normalized.json")
+    groups_out = out_dir / (events_path.stem + ".groups.json")
     with open(norm_out, "w", encoding="utf-8") as f:
         json.dump([e.to_dict() for e in normalized], f, indent=2, default=str)
     with open(groups_out, "w", encoding="utf-8") as f:

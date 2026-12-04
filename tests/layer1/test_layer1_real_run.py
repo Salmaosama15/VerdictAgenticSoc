@@ -7,7 +7,7 @@ process is flagged as noise on the APT29 lab capture.
 
 The CALDERA report is read ONLY here (tests), never by the pipeline.
 If your old test_no_caldera_attack_event_is_flagged_noise matches attack events
-by PID alone, delete it: Windows reuses PIDs, so it also counts GHOSTS processes
+by PID alone, delete it: Windows reuses PIDs, so it also counts benign processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
@@ -27,9 +27,9 @@ CALDERA_REPORT = ROOT / "fixtures" / "apt29-run" / "ground-truth" / "caldera-rep
 
 BASE = datetime(2026, 11, 28, 20, 42, tzinfo=timezone.utc)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
-GHOSTS_RULE = [{
-    "id": "ghosts-process-lineage", "description": "GHOSTS lineage",
-    "source_types": ["wazuh_sysmon", "wazuh_security"], "match": "ghosts_lineage",
+LINEAGE_RULE = [{
+    "id": "benign-automation-lineage", "description": "allowlisted benign automation lineage",
+    "source_types": ["wazuh_sysmon", "wazuh_security"], "match": "allowlisted_lineage",
     "override_soft_protection": True,
     "params": {"markers": ["ghosts.exe", "selenium-manager.exe", "deskapp"]},
 }]
@@ -52,7 +52,7 @@ def test_external_ip_ignores_ipv6_local_and_private():
         assert _is_external_ip(ip), ip
 
 
-def test_ghosts_lineage_does_not_leak_through_pid_reuse():
+def test_lineage_does_not_leak_through_pid_reuse():
     evs = [
         ev("g1", 1, process_id=1116, parent_process_id=11236, parent_process_name=SEL,
            process_name="cmd.exe", command_line="cmd /c wmic"),
@@ -65,7 +65,7 @@ def test_ghosts_lineage_does_not_leak_through_pid_reuse():
         ev("a1net", 61, event_kind="network_connection", process_id=1116),
     ]
     apply_safety_override(evs)
-    apply_noise_rules(evs, GHOSTS_RULE)
+    apply_noise_rules(evs, LINEAGE_RULE)
     flags = {e.event_id: e.is_noise for e in evs}
     assert flags == {"g1": True, "g1dns": True, "a0": False, "a1": False, "a1net": False}
 
@@ -79,10 +79,10 @@ def test_soft_protection_needs_override_but_hard_protection_never_yields():
     apply_safety_override(evs)
     assert soft._protected and not soft._hard_protected
     assert hard._hard_protected
-    apply_noise_rules(evs, GHOSTS_RULE)
+    apply_noise_rules(evs, LINEAGE_RULE)
     assert soft.is_noise and not hard.is_noise
     soft.is_noise = False
-    no_override = [dict(GHOSTS_RULE[0], override_soft_protection=False)]
+    no_override = [dict(LINEAGE_RULE[0], override_soft_protection=False)]
     apply_noise_rules(evs, no_override)
     assert not soft.is_noise
 
@@ -163,11 +163,11 @@ def test_no_caldera_attack_process_is_flagged_noise():
 
 
 @pytest.mark.skipif(not SMOKE01.exists(), reason="real APT29 fixture not present")
-def test_real_run_produces_groups_and_flags_ghosts_noise():
+def test_real_run_produces_groups_and_flags_lineage_noise():
     raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
     normalized, groups = run_pipeline(raw)
     assert len({e.event_id for e in normalized}) == len(normalized)
-    assert any((e.noise_reason or "").startswith("ghosts") for e in normalized)
+    assert any((e.noise_reason or "").startswith("benign-automation") for e in normalized)
     assert len(groups) > 1
     grouped = sum(len(g.event_ids) for g in groups)
     assert grouped == sum(1 for e in normalized if not e.is_noise and e.ts)

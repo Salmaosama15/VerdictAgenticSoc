@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "source_run": "baseline-run",
+  "source_events": 2995,
+  "time_range": [
+    "2026-11-28T21:37:28.944000+00:00",
+    "2026-11-28T21:59:08.982000+00:00"
+  ],
+  "process_starts": 2965,
+  "fingerprints": {
+    "proc|cmd.exe|\"cmd\" /c \"wmic os get osarchitecture\"": 490,
+    "proc|wmic.exe|wmic os get osarchitecture": 490,
+    "proc|wmic.exe|wmic datafile where name='c:\\\\program files\\\\mozilla firefox\\\\firefox.exe' get version /value": 488,
+    "proc|cmd.exe|\"cmd\" /c \"geckodriver --version\"": 487,
+    "proc|cmd.exe|\"cmd\" /c \"wmic datafile where name='c:\\\\program files\\\\mozilla firefox\\\\firefox.exe' get version /value\"": 487,
+    "proc|conhost.exe|\\??\\c:\\windows\\system32\\conhost.exe <hex> -forcev1": 248,
+    "proc|selenium-manager.exe|\"c:\\tools\\deskapp\\x64\\selenium-manager\\windows\\selenium-manager.exe\" --browser \"firefox\" --browser-path \"c:\\program files\\mozilla firefox\\firefox.exe\" --language-binding csharp --output json": 245,
+    "proc|runtimebroker.exe|c:\\windows\\system32\\runtimebroker.exe -embedding": 4,
+    "proc|dllhost.exe|c:\\windows\\system32\\dllhost.exe /processid:{<guid>}": 2,
+    "proc|hxtsr.exe|\"c:\\program files\\windowsapps\\microsoft.windowscommunicationsapps_<n>.<n>.<n>.0_x64__8wekyb3d8bbwe\\hxtsr.exe\" -servername:hx.ipc.server": 2,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:backgroundtaskhost.webaccountprovider": 2,
+    "proc|svchost.exe|c:\\windows\\system32\\svchost.exe -k netsvcs -p -s wisvc": 2,
+    "proc|svchost.exe|c:\\windows\\system32\\svchost.exe -k netsvcs -p -s gpsvc": 2,
+    "proc|svchost.exe|c:\\windows\\system32\\svchost.exe -k wsappx -p -s appxsvc": 1,
+    "proc|sppsvc.exe|c:\\windows\\system32\\sppsvc.exe": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:cortanaui.appx3bn25b6f886wmg6twh<n>vprk9tnbf.mca": 1,
+    "proc|svchost.exe|c:\\windows\\system32\\svchost.exe -k wusvcs -p -s waasmedicsvc": 1,
+    "proc|svchost.exe|c:\\windows\\system32\\svchost.exe -k netsvcs -p -s wlidsvc": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:shellfeedsui.appxnj65k2d1a1rnztt2t2nng5ctmk3e76pn.mca": 1,
+    "proc|locationnotificationwindows.exe|\"c:\\windows\\system32\\locationnotificationwindows.exe\"": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:app.appxxw3e32mpkfkfbh0tznpwwqfw96t0tfx6.mca": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:app.appxmtcan0h2tfbfy7k9kn8hbxb6dmzz1zh0.mca": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:global.rulesengine.appxgphnekvm0vv49drvfehh4b6kyf6ckafp.mca": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:global.accounts.appxqe94epy97qwa6w3j6w132e8zvcs117nd.mca": 1,
+    "proc|backgroundtaskhost.exe|\"c:\\windows\\system32\\backgroundtaskhost.exe\" -servername:global.irisservice.appxwt29n3t7x7q6fgyrrbbqxwzkqjfjaw4y.mca": 1,
+    "proc|mpcmdrun.exe|\"c:\\programdata\\microsoft\\windows defender\\platform\\4.18.<n>.4-0\\mpcmdrun.exe\" signatureupdate -schedulejob -restrictprivileges": 1,
+    "proc|mpcmdrun.exe|\"c:\\programdata\\microsoft\\windows defender\\platform\\4.18.<n>.4-0\\mpcmdrun.exe\" signaturesupdateservice -schedulejob -unmanagedupdate": 1,
+    "proc|mpcmdrun.exe|\"c:\\programdata\\microsoft\\windows defender\\platform\\4.18.<n>.4-0\\mpcmdrun.exe\" signaturesupdateservice -schedulejob -httpdownload -restrictprivileges": 1,
+    "proc|taskhostw.exe|taskhostw.exe \"c:\\program files (x86)\\microsoft\\edgeupdate\\microsoftedgeupdate.exe\" /c": 1
+  }
+}
