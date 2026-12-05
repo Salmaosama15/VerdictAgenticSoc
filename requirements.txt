@@ -1,1 +1,4 @@
 pydantic
+openai
+chromadb
+python-dotenv
