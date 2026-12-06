@@ -11,21 +11,26 @@ by PID alone, delete it: Windows reuses PIDs, so it also counts GHOSTS processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, apply_noise_rules, apply_safety_override, ensure_unique_event_ids,
-    group_events, run_pipeline, _is_external_ip,
+    NormalizedEvent,
+    _is_external_ip,
+    apply_noise_rules,
+    apply_safety_override,
+    ensure_unique_event_ids,
+    group_events,
+    run_pipeline,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE01 = ROOT / "fixtures" / "apt29-run" / "sanitized" / "events.jsonl"
 CALDERA_REPORT = ROOT / "fixtures" / "apt29-run" / "ground-truth" / "caldera-report.sanitized.json"
 
-BASE = datetime(2026, 11, 28, 20, 42, tzinfo=timezone.utc)
+BASE = datetime(2026, 11, 28, 20, 42, tzinfo=UTC)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
 GHOSTS_RULE = [{
     "id": "ghosts-process-lineage", "description": "GHOSTS lineage",
@@ -122,7 +127,7 @@ def _read_key():
             if run:
                 try:
                     dt = datetime.fromisoformat(str(run).replace("Z", "+00:00"))
-                    t = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+                    t = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
                 except ValueError:
                     pass
             steps.append((pid, t))

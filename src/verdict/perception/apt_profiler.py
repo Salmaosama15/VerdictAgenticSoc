@@ -5,12 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from verdict.perception.schemas import (
-    TTPMatch,
     TimelineEntry,
+    TTPMatch,
     extract_event_id,
     parse_timestamp,
 )
-
 
 DEFAULT_TECHNIQUE_METADATA: dict[str, tuple[str, str]] = {
     "T1059": ("Command and Scripting Interpreter", "Execution"),

@@ -1,0 +1,96 @@
+import json
+from datetime import datetime
+
+from verdict.common.schemas import Event, Incident
+from verdict.knowledge.mitre_loader import ingest_mitre
+from verdict.knowledge.vector_store import VectorStore
+from verdict.perception.enrichment import Enricher
+
+
+class FakeLLM:
+    def chat_json(self, system, user):
+        return {
+            "summary": "Encoded PowerShell launched from Word.",
+            "attack_stage": "execution",
+            "likely_benign": False,
+            "confidence": 0.8,
+            "ttp_hints": [
+                {
+                    "technique_id": "T1059.001",
+                    "justification": "encoded command",
+                    "evidence_event_ids": ["E1"],
+                },
+                {
+                    "technique_id": "T9999",
+                    "justification": "invented",
+                    "evidence_event_ids": ["E1"],
+                },
+                {
+                    "technique_id": "T1003",
+                    "justification": "fake event id",
+                    "evidence_event_ids": ["E99"],
+                },
+            ],
+            "missing_evidence": ["parent process tree on WIN-01"],
+        }
+
+
+def _tech(tid, name, desc, phase):
+    return {
+        "type": "attack-pattern",
+        "name": name,
+        "description": desc,
+        "kill_chain_phases": [{"phase_name": phase}],
+        "external_references": [{"source_name": "mitre-attack", "external_id": tid}],
+    }
+
+
+def test_enrich_drops_ungrounded_ttps(tmp_path):
+    stix = tmp_path / "mitre.json"
+    stix.write_text(
+        json.dumps(
+            {
+                "objects": [
+                    _tech(
+                        "T1059.001",
+                        "PowerShell",
+                        "Adversaries abuse powershell.exe and encoded commands.",
+                        "execution",
+                    ),
+                    _tech(
+                        "T1003",
+                        "OS Credential Dumping",
+                        "Adversaries dump credentials from lsass.",
+                        "credential-access",
+                    ),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = VectorStore(path=str(tmp_path / "chroma"))
+    ingest_mitre(store, str(stix))
+
+    event = Event(
+        ts=datetime(2026, 11, 29, 10, 0),
+        host="WIN-01",
+        source="sysmon",
+        raw={
+            "data": {
+                "win": {
+                    "eventdata": {
+                        "commandLine": "powershell.exe -enc JABz",
+                        "parentImage": "winword.exe",
+                    }
+                }
+            }
+        },
+    )
+    result = Enricher(store=store, llm=FakeLLM()).enrich(
+        Incident(incident_id="INC-1", events=[event])
+    )
+
+    assert [h.technique_id for h in result.ttp_hints] == ["T1059.001"]
+    assert len(result.validation_notes) == 2
+    assert result.missing_evidence == ["parent process tree on WIN-01"]
+    assert any(ref.startswith("MITRE:") for ref in result.context_refs)

@@ -22,13 +22,15 @@ Sections
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import random
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
@@ -58,7 +60,7 @@ from verdict.perception.sufficiency import evaluate_sufficiency, normalize_gaps
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-T0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=UTC)
 _UNSET = object()
 
 
@@ -189,7 +191,7 @@ def steps(out: PerceptionOutput) -> list[str]:
 ])
 def test_parse_timestamp_normalizes_to_one_utc_instant(value: Any) -> None:
     dt = parse_timestamp(value)
-    assert dt == datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    assert dt == datetime(2026, 11, 30, 10, 0, tzinfo=UTC)
     assert dt.utcoffset() == timedelta(0)
 
 
@@ -434,7 +436,7 @@ def test_timeline_sorted_across_mixed_timezones_and_input_types() -> None:
     tl = build_profile(events).timeline
     assert [e.event_ids for e in tl] == [["a"], ["c"], ["b"], ["d"], ["e"]]
     assert all(e.timestamp.utcoffset() == timedelta(0) for e in tl)
-    assert all(x.timestamp <= y.timestamp for x, y in zip(tl, tl[1:]))
+    assert all(x.timestamp <= y.timestamp for x, y in itertools.pairwise(tl))
 
 
 def test_equal_timestamps_break_ties_by_event_id_deterministically() -> None:
@@ -810,7 +812,7 @@ def test_fetcher_returning_only_duplicate_or_invalid_events_counts_as_stalled() 
     out = PerceptionPipeline(max_iterations=5, evidence_fetcher=fetcher).run(
         make_incident([ev("e0", at(0))], gaps=["need logs"]))
     assert len(fetcher.calls) == 1
-    fetched = [a for a in out.audit_trail if a["step"] == "adaptive_evidence_fetched"][0]
+    fetched = next(a for a in out.audit_trail if a["step"] == "adaptive_evidence_fetched")
     assert fetched["metadata"]["added_events"] == 0 and fetched["metadata"]["stalled"] is True
     assert len(out.timeline) == 1
 
@@ -872,24 +874,24 @@ def test_audit_trail_is_ordered_json_serializable_and_timestamped() -> None:
     stamps = [parse_timestamp(a["timestamp"]) for a in out.audit_trail]
     assert all(s.utcoffset() == timedelta(0) for s in stamps) and stamps == sorted(stamps)
     assert set(out.audit_trail[0]) == {"timestamp", "step", "detail", "metadata"}
-    profiling = [a for a in out.audit_trail if a["step"] == "apt_profiling_complete"][0]["metadata"]
+    profiling = next(a for a in out.audit_trail if a["step"] == "apt_profiling_complete")["metadata"]
     assert profiling["duplicate_events"] == 0
 
 
 def test_duplicate_events_reported_in_audit_metadata() -> None:
     out = PerceptionPipeline().run(make_incident([ev("d", at(1)), ev("d", at(2)), ev("d", at(3))]))
-    profiling = [a for a in out.audit_trail if a["step"] == "apt_profiling_complete"][0]["metadata"]
+    profiling = next(a for a in out.audit_trail if a["step"] == "apt_profiling_complete")["metadata"]
     assert profiling["duplicate_events"] == 2
 
 
 def test_custom_min_clarity_confidence_changes_route() -> None:
-    inc = lambda: make_incident([ev("e0", at(0))], controls=[ctl(conf=0.8)])  # noqa: E731
+    inc = lambda: make_incident([ev("e0", at(0))], controls=[ctl(conf=0.8)])
     assert PerceptionPipeline(min_clarity_confidence=0.7).run(inc()).route_to == "layer_3"
     assert PerceptionPipeline(min_clarity_confidence=0.9).run(inc()).route_to == "layer_2"
 
 
 def test_require_all_controls_clear_option_flows_through_pipeline() -> None:
-    mixed = lambda: make_incident([ev("e0", at(0))], controls=[ctl("a"), ctl("b", clear=False)])  # noqa: E731
+    mixed = lambda: make_incident([ev("e0", at(0))], controls=[ctl("a"), ctl("b", clear=False)])
     assert PerceptionPipeline().run(mixed()).route_to == "layer_3"
     assert PerceptionPipeline(require_all_controls_clear=True).run(mixed()).route_to == "layer_2"
     all_clear = make_incident([ev("e0", at(0))], controls=[ctl("a"), ctl("b")])
@@ -897,7 +899,7 @@ def test_require_all_controls_clear_option_flows_through_pipeline() -> None:
 
 
 def test_strict_grounding_option_flows_through_pipeline() -> None:
-    inc = lambda: make_incident([ev("benign", at(1))],  # noqa: E731
+    inc = lambda: make_incident([ev("benign", at(1))],
                                 hints=[{"technique_id": "T1003.001", "supporting_event_ids": ["benign"]}])
     assert len(PerceptionPipeline().run(inc()).ttp_matches) == 1
     assert PerceptionPipeline(strict_technique_grounding=True).run(inc()).ttp_matches == []
@@ -1018,7 +1020,7 @@ def test_scenario_caldera_lab_with_ghosts_noise_clear_control() -> None:
     assert [e.event_ids[0] for e in out.timeline if not e.is_benign_noise] == ["cal-1", "cal-2", "cal-3"]
     assert [e.event_ids[0] for e in out.timeline if e.technique_id] == ["cal-1", "cal-2", "cal-3"]
     assert {m.technique_id for m in out.ttp_matches} == {"T1059.001", "T1003.001", "T1021.001"}
-    profiling = [a for a in out.audit_trail if a["step"] == "apt_profiling_complete"][0]["metadata"]
+    profiling = next(a for a in out.audit_trail if a["step"] == "apt_profiling_complete")["metadata"]
     assert profiling["dropped_ungrounded_ttps"] == 2 and profiling["dropped_ungrounded_events"] == 1
     assert out.evidence_sufficient and out.route_to == "layer_3"
 
@@ -1203,3 +1205,86 @@ def test_fixed_failed_store_write_should_not_leave_feedback_in_log() -> None:
     with pytest.raises(RuntimeError):
         pipe.apply_feedback(FeedbackRecord("inc", "analyst_review", "tp", "n"))
     assert pipe.recorded_feedback == []
+
+def test_end_to_end_preprocessor_enricher_to_pipeline(tmp_path) -> None:
+    import json
+
+    from verdict.knowledge.mitre_loader import ingest_mitre
+    from verdict.knowledge.vector_store import VectorStore
+    from verdict.layer1_perception.preprocessor import run_pipeline
+    from verdict.perception.enrichment import (
+        Enricher,
+        explained_to_pipeline_input,
+        group_to_incident,
+    )
+    from verdict.perception.pipeline import PerceptionPipeline
+
+    stix_path = tmp_path / "mitre.json"
+    stix_path.write_text(
+        json.dumps(
+            {
+                "objects": [
+                    {
+                        "type": "attack-pattern",
+                        "name": "Command and Scripting Interpreter: PowerShell",
+                        "description": "Adversaries abuse powershell.exe.",
+                        "kill_chain_phases": [{"phase_name": "execution"}],
+                        "external_references": [
+                            {"source_name": "mitre-attack", "external_id": "T1059.001"}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = VectorStore(path=str(tmp_path / "chroma"))
+    ingest_mitre(store, str(stix_path))
+
+    class StubLLM:
+        def chat_json(self, system: str, user: str) -> dict[str, Any]:
+            return {
+                "summary": "PowerShell execution observed on host.",
+                "attack_stage": "execution",
+                "likely_benign": False,
+                "confidence": 0.85,
+                "ttp_hints": [
+                    {
+                        "technique_id": "T1059.001",
+                        "justification": "PowerShell command line in event.",
+                        "evidence_event_ids": ["E1"],
+                    },
+                    {
+                        "technique_id": "T9999",
+                        "justification": "Not in retrieved context.",
+                        "evidence_event_ids": ["E1"],
+                    },
+                ],
+                "missing_evidence": ["parent process tree"],
+            }
+
+    raw_events = [
+        {
+            "id": "raw-ps-001",
+            "timestamp": "2026-11-30T10:00:00Z",
+            "agent": {"name": "WIN-WORKSTATION-01"},
+            "rule": {"id": "100001", "level": 10, "description": "Encoded PowerShell"},
+            "data": {"win": {"eventdata": {"image": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "commandLine": "powershell.exe -enc AAA"}}},
+        }
+    ]
+    norm_events, groups = run_pipeline(raw_events)
+    assert len(norm_events) >= 1
+    assert len(groups) >= 1
+
+    incident = group_to_incident(groups[0], norm_events)
+    explained = Enricher(store=store, llm=StubLLM()).enrich(incident)
+    pipeline_input = explained_to_pipeline_input(incident, explained)
+    output = PerceptionPipeline().run(pipeline_input)
+
+    assert len(output.timeline) >= 1
+    assert any(m.technique_id == "T1059.001" for m in output.ttp_matches)
+    assert all(m.technique_id != "T9999" for m in output.ttp_matches)
+    assert any(norm_events[0].event_id in m.supporting_event_ids for m in output.ttp_matches if m.technique_id == "T1059.001")
+    assert any("parent process tree" in u for u in output.declared_uncertainties)
+    assert any(ref.startswith("MITRE:") for ref in output.context_refs)
+    assert output.route_to == "layer_2"

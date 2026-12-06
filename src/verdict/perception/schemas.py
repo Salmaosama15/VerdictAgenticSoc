@@ -3,9 +3,8 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
-
 
 # Matches timezone offsets like +0000 or -0400 at the end of ISO-8601 strings (for Python 3.10 compatibility).
 _TZ_OFFSET_NO_COLON_RE = re.compile(r"([+-]\d{2})(\d{2})$")
@@ -16,7 +15,7 @@ FEEDBACK_TYPES: tuple[str, ...] = ("analyst_review", "verification")
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp formatted as an ISO-8601 string."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def parse_timestamp(value: datetime | str) -> datetime:
@@ -36,8 +35,8 @@ def parse_timestamp(value: datetime | str) -> datetime:
         raise TypeError(f"Unsupported timestamp type: {type(value).__name__}")
 
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def extract_event_id(event: Any) -> str | None:
