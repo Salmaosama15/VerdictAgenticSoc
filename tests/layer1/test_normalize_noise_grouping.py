@@ -20,13 +20,12 @@ from pathlib import Path
 import pytest
 
 from verdict.layer1_perception.preprocessor import (
-    normalize,
-    apply_safety_override,
     apply_noise_rules,
+    apply_safety_override,
     group_events,
-    run_pipeline,
-    load_field_map,
     load_noise_rules,
+    normalize,
+    run_pipeline,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
