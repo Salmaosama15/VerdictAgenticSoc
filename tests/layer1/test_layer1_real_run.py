@@ -11,6 +11,7 @@ by PID alone, delete it: Windows reuses PIDs, so it also counts benign processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,12 +19,34 @@ import pytest
 
 from verdict.layer1_perception.preprocessor import (
     NormalizedEvent, apply_noise_rules, apply_safety_override, ensure_unique_event_ids,
-    group_events, run_pipeline, _is_external_ip,
+    group_events, run_pipeline, _is_external_ip, load_jsonl,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-SMOKE01 = ROOT / "fixtures" / "apt29-run" / "sanitized" / "events.jsonl"
-CALDERA_REPORT = ROOT / "fixtures" / "apt29-run" / "ground-truth" / "caldera-report.sanitized.json"
+# Which captured runs the real-data tests use (no folder name is hard-coded).
+#  - default: every folder under fixtures/ that has BOTH sanitized/events.jsonl and
+#    ground-truth/caldera-report.sanitized.json (so a new run is picked up automatically;
+#    the baseline run has no ground truth and is skipped);
+#  - to test one run only, set VERDICT_RUN to its folder name or path (PowerShell):
+#        $env:VERDICT_RUN = "fin7-run"
+#        $env:VERDICT_RUN = "C:\\path\\to\\some-run"
+FIXTURES = ROOT / "fixtures"
+
+
+def _discover_runs():
+    chosen = os.environ.get("VERDICT_RUN")
+    if chosen:
+        p = Path(chosen)
+        if not p.is_absolute():
+            p = FIXTURES / chosen if (FIXTURES / chosen).exists() else ROOT / chosen
+        return [p]
+    return sorted(d for d in FIXTURES.glob("*")
+                  if (d / "sanitized" / "events.jsonl").exists()
+                  and (d / "ground-truth" / "caldera-report.sanitized.json").exists())
+
+
+RUNS = _discover_runs()
+
 
 BASE = datetime(2026, 11, 28, 20, 42, tzinfo=timezone.utc)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
@@ -108,8 +131,30 @@ def test_event_ids_made_unique():
 
 # ---------- integration on the real APT29 capture ----------
 
-def _read_key():
-    report = json.loads(CALDERA_REPORT.read_text(encoding="utf-8-sig"))
+def _parse_time(v):
+    if not v:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
+def _report_path(run_dir):
+    """Prefer the sanitized report; fall back to a local-only copy (never committed)
+    named caldera-report.local.json when the sanitized one is missing or empty."""
+    gt = run_dir / "ground-truth"
+    sanitized = gt / "caldera-report.sanitized.json"
+    if sanitized.exists() and sanitized.stat().st_size > 100:
+        return sanitized
+    return gt / "caldera-report.local.json"
+
+
+def _read_key(report_path):
+    """-> (steps [(pid, first_time, last_time)], agent_pids). first/last = earliest/latest of
+    delegated, agent_reported_time and run (the process starts somewhere in that span)."""
+    report = json.loads(report_path.read_text(encoding="utf-8-sig"))
     steps, agent_pids = [], set()
     for agent in (report.get("steps") or {}).values():
         for st in (agent or {}).get("steps") or []:
@@ -117,15 +162,9 @@ def _read_key():
                 pid = int(st.get("pid"))
             except (TypeError, ValueError):
                 continue
-            t = None
-            run = st.get("run")
-            if run:
-                try:
-                    dt = datetime.fromisoformat(str(run).replace("Z", "+00:00"))
-                    t = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
-                except ValueError:
-                    pass
-            steps.append((pid, t))
+            times = [t for t in (_parse_time(st.get(k)) for k in ("delegated", "agent_reported_time", "run", "finish"))
+                     if t is not None]
+            steps.append((pid, min(times) if times else None, max(times) if times else None))
     hg = report.get("host_group") or []
     for agent in (hg.values() if isinstance(hg, dict) else hg):
         try:
@@ -135,39 +174,43 @@ def _read_key():
     return steps, agent_pids
 
 
-@pytest.mark.skipif(not (SMOKE01.exists() and CALDERA_REPORT.exists()), reason="real APT29 fixtures not present")
-def test_no_caldera_attack_process_is_flagged_noise():
-    raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+@pytest.mark.parametrize("run_dir", RUNS, ids=[r.name for r in RUNS])
+def test_no_caldera_attack_process_is_flagged_noise(run_dir):
+    events_file = run_dir / "sanitized" / "events.jsonl"
+    report_file = _report_path(run_dir)
+    assert report_file.exists(), f"no usable CALDERA report in {run_dir / 'ground-truth'}"
+    raw = load_jsonl(events_file)
     normalized, groups = run_pipeline(raw)
-    steps, agent_pids = _read_key()
+    steps, agent_pids = _read_key(report_file)
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 
-    by_inst = {}
+    by_pid = {}
     for e in normalized:
         inst = getattr(e, "_instance", None)
         if inst is not None:
-            by_inst.setdefault(inst, []).append(e)
+            by_pid.setdefault(inst[1], {}).setdefault(inst, []).append(e)
 
-    checked, wrongly_flagged = 0, []
-    for pid, t in steps:
-        for inst, evs in by_inst.items():
-            if inst[1] != pid or (t is not None and not (t - 10 <= inst[2] <= t + 90)):
+    checked, wrongly_flagged = 0, set()
+    for pid, t0, t1 in steps:
+        for inst, evs in by_pid.get(pid, {}).items():
+            if t0 is not None and not (t0 - 10 <= inst[2] <= t1 + 90):
                 continue
             parents = {e._parent_instance[1] for e in evs if getattr(e, "_parent_instance", None)}
             if not (parents & agent_pids):
                 continue        # a different process that merely reuses this pid
             checked += 1
-            wrongly_flagged += [e.event_id for e in evs if e.is_noise]
+            wrongly_flagged.update(e.event_id for e in evs if e.is_noise)
     assert checked > 0, "no CALDERA attack process could be tied to the agent"
-    assert wrongly_flagged == [], f"{len(wrongly_flagged)} attack events flagged as noise"
+    assert not wrongly_flagged, f"{len(wrongly_flagged)} attack events flagged as noise"
 
 
-@pytest.mark.skipif(not SMOKE01.exists(), reason="real APT29 fixture not present")
-def test_real_run_produces_groups_and_flags_lineage_noise():
-    raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+@pytest.mark.parametrize("run_dir", RUNS, ids=[r.name for r in RUNS])
+def test_real_run_produces_groups_and_flags_noise(run_dir):
+    events_file = run_dir / "sanitized" / "events.jsonl"
+    raw = load_jsonl(events_file)
     normalized, groups = run_pipeline(raw)
     assert len({e.event_id for e in normalized}) == len(normalized)
-    assert any((e.noise_reason or "").startswith("benign-automation") for e in normalized)
+    assert any(e.is_noise for e in normalized), "no event was flagged as noise"
     assert len(groups) > 1
     grouped = sum(len(g.event_ids) for g in groups)
     assert grouped == sum(1 for e in normalized if not e.is_noise and e.ts)

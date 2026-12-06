@@ -54,6 +54,11 @@ MITRE_PROTECTION_MIN_LEVEL = 12
 ENTITY_LINK_GAP_SECONDS = 60     # shared user + external IP link must be this close in time
 ORPHAN_ATTACH_SECONDS = 10       # events with no process id attach to the nearest process event within this
 ORPHAN_RUN_GAP_SECONDS = 30      # leftover process-less events on a host group together if this close
+# Time-window limits applied INSIDE each entity group (entity mode only). Without them, one
+# long-running parent (e.g. an attack agent running steps for an hour) becomes one huge group.
+GROUP_SPLIT_GAP_SECONDS = 120    # a pause longer than this inside a group starts a new group
+GROUP_MAX_SPAN_SECONDS = 600     # a group never spans more than 10 minutes
+GROUP_MAX_EVENTS = 500           # a group never holds more than 500 events
 GENERIC_USERS = {"system", "network service", "local service", "anonymous logon"}
 # Parents that spawn unrelated things (siblings). Linking a child to one of these would
 # merge unrelated process trees (e.g. benign automation + the attack) into one group, so we do not.
@@ -191,6 +196,41 @@ def _event_hash(raw: Dict[str, Any]) -> str:
     return hashlib.sha256(blob).hexdigest()[:16]
 
 
+_VALID_ESCAPE_OR_BACKSLASH = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _repair_json_escapes(line: str) -> str:
+    """Double any backslash that is not part of a valid JSON escape (e.g. C:\\users\\x -> C:\\\\users)."""
+    return _VALID_ESCAPE_OR_BACKSLASH.sub(lambda m: m.group(0) if m.group(1) else "\\\\", line)
+
+
+def load_jsonl(path: Path) -> List[Dict[str, Any]]:
+    """
+    Read a .jsonl file. Normal lines are parsed as-is. A line with an invalid backslash
+    escape (some sanitised exports have them) is repaired once and re-parsed; a line that
+    still cannot be parsed is skipped. Counts of repaired/skipped lines are logged.
+    """
+    events: List[Dict[str, Any]] = []
+    repaired = skipped = 0
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                try:
+                    events.append(json.loads(_repair_json_escapes(line)))
+                    repaired += 1
+                except json.JSONDecodeError:
+                    skipped += 1
+    if repaired or skipped:
+        logger.warning("load_jsonl(%s): %d line(s) repaired (invalid escapes), %d skipped (unparseable)",
+                       path, repaired, skipped)
+    return events
+
+
 def load_field_map(path: Path = DEFAULT_FIELD_MAP) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
@@ -216,6 +256,8 @@ def classify_source(raw: Dict[str, Any]) -> str:
 
     if event_type is not None or "suricata" in location or "suricata" in str(decoder).lower():
         return "suricata"
+    if str(decoder).lower() in ("sca", "syscollector") or location in ("sca", "syscollector"):
+        return "wazuh_inventory"      # scheduled compliance / inventory snapshots (not activity)
     if "sysmon" in provider.lower():
         return "wazuh_sysmon"
     if event_id in ("4688", "4689") or "security" in provider.lower():
@@ -238,6 +280,9 @@ SECURITY_EVENT_KINDS = {
     "4698": "scheduled_task", "4702": "scheduled_task",
     "5379": "credential_read",       # Credential Manager credentials were read
     "4799": "group_enumeration",     # a security-enabled local group membership was enumerated
+    "4798": "user_enumeration",      # a user's local group membership was enumerated
+    "4648": "explicit_credential_logon",   # logon with explicit credentials (lateral movement signal)
+    "4768": "kerberos_tgt", "4769": "kerberos_service_ticket", "4776": "ntlm_auth",
 }
 
 
@@ -250,6 +295,9 @@ def classify_event_kind(raw: Dict[str, Any], source_type: str) -> str:
         return event_type or "unknown"
     if source_type == "wazuh_powershell":
         return "script_block"
+    if source_type == "wazuh_inventory":
+        d = str(_get_path(raw, "decoder.name") or raw.get("location") or "").lower()
+        return "compliance_scan" if d == "sca" else "inventory_scan"
     if source_type == "wazuh_sysmon" and event_id in SYSMON_EVENT_KINDS:
         return SYSMON_EVENT_KINDS[event_id]
     if source_type == "wazuh_security" and event_id in SECURITY_EVENT_KINDS:
@@ -552,7 +600,13 @@ def _matches_baseline_fingerprint(ev: NormalizedEvent, params: Dict[str, Any]) -
     return known.get(fp, 0) >= params.get("min_count", 1)
 
 
+def _all_events_of_source(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """Matches every event; the rule's source_types decides which events that is."""
+    return True
+
+
 NOISE_MATCHERS = {
+    "all_events_of_source": _all_events_of_source,
     "suricata_event_type_is": _suricata_event_type_is,
     "suricata_internal_known_port": _suricata_internal_known_port,
     "allowlisted_lineage": _allowlisted_lineage,
@@ -716,15 +770,52 @@ class _UnionFind:
             self.parent[rb] = ra
 
 
+def _segment_by_time(idxs: List[int], non_noise: List[NormalizedEvent]) -> List[List[int]]:
+    """Split one entity cluster into time segments: start a new segment after a pause longer than
+    GROUP_SPLIT_GAP_SECONDS, or when the segment would exceed GROUP_MAX_SPAN_SECONDS or GROUP_MAX_EVENTS."""
+    ordered = sorted(idxs, key=lambda i: non_noise[i].ts)
+    segs: List[List[int]] = []
+    cur: List[int] = []
+    cur_start = last_t = 0.0
+    for i in ordered:
+        t = datetime.fromisoformat(non_noise[i].ts).timestamp()
+        if cur and (t - last_t > GROUP_SPLIT_GAP_SECONDS
+                    or t - cur_start > GROUP_MAX_SPAN_SECONDS
+                    or len(cur) >= GROUP_MAX_EVENTS):
+            segs.append(cur)
+            cur = []
+        if not cur:
+            cur_start = t
+        cur.append(i)
+        last_t = t
+    if cur:
+        segs.append(cur)
+    return segs
+
+
 def _build_groups(
     non_noise: List[NormalizedEvent],
     uf: _UnionFind,
     noise_events: Optional[List[NormalizedEvent]],
     reason: str,
+    split: bool = False,
 ) -> List[IncidentGroup]:
-    clusters: Dict[int, List[int]] = {}
+    raw_clusters: Dict[int, List[int]] = {}
     for i in range(len(non_noise)):
-        clusters.setdefault(uf.find(i), []).append(i)
+        raw_clusters.setdefault(uf.find(i), []).append(i)
+
+    # entity mode: cut each entity cluster into time segments (pause / span / size limits)
+    clusters: Dict[Tuple[int, int], List[int]] = {}
+    was_split: set = set()
+    for root, idxs in raw_clusters.items():
+        if not split:
+            clusters[(root, 0)] = idxs
+            continue
+        segs = _segment_by_time(idxs, non_noise)
+        for n, seg in enumerate(segs):
+            clusters[(root, n)] = seg
+            if len(segs) > 1:
+                was_split.add((root, n))
 
     noise_by_host: Dict[str, List[Tuple[datetime, str]]] = {}
     for nev in noise_events or []:
@@ -732,7 +823,7 @@ def _build_groups(
             noise_by_host.setdefault(nev.host, []).append((datetime.fromisoformat(nev.ts), nev.event_id))
 
     groups: List[IncidentGroup] = []
-    for cluster_idxs in clusters.values():
+    for ckey, cluster_idxs in clusters.items():
         cluster_events = [non_noise[i] for i in cluster_idxs]
         cluster_events.sort(key=lambda e: e.ts)
         hosts = sorted({e.host for e in cluster_events if e.host})
@@ -758,7 +849,7 @@ def _build_groups(
             end_ts=cluster_events[-1].ts if cluster_events else None,
             event_ids=event_ids,
             shared_entities={"users": users, "ips": ips},
-            group_reason=reason,
+            group_reason=reason + ("+time_segmented" if ckey in was_split else ""),
             counts={"event_count": len(cluster_events)},
             nearby_noise_event_ids=nearby_noise_ids,
         ))
@@ -890,8 +981,9 @@ def group_events(
 
     mode="time"   (default, original behaviour): same-host time gap, shared
                   user+ip, parent->child pid. On a dense run this merges everything.
-    mode="entity" (used by run_pipeline): process trees + shared entities;
-                  time is only used to attach/limit links. See _group_by_entities.
+    mode="entity" (used by run_pipeline): process trees + shared entities, then each
+                  entity group is cut into time segments (pause/span/size limits) so a
+                  long-running agent does not become one huge group. See _group_by_entities.
     """
     if mode == "entity":
         assign_process_instances(events)
@@ -905,7 +997,7 @@ def group_events(
         reason = _group_by_time_and_entities(non_noise, uf, time_gap_seconds)
     else:
         raise ValueError(f"Unknown grouping mode: {mode!r}")
-    return _build_groups(non_noise, uf, noise_events, reason)
+    return _build_groups(non_noise, uf, noise_events, reason, split=(mode == "entity"))
 
 
 # ---------------------------------------------------------------------------

@@ -81,3 +81,21 @@ def test_missing_baseline_file_does_nothing():
           "params": {"baseline_file": "does_not_exist.json"}}]
     apply_noise_rules([ev], r)
     assert not ev.is_noise
+
+
+# ---------- scheduled inventory / compliance scans ----------
+
+def test_inventory_and_compliance_scans_are_classified_but_not_flagged_as_noise():
+    """They are labelled for clarity, but never hidden: inventory snapshots can list attacker
+    processes and connections, so no rule flags them by default."""
+    from verdict.layer1_perception.preprocessor import normalize, load_noise_rules
+    fm = {"common": {"timestamp": "timestamp", "host": "agent.name"}}
+    sca = {"timestamp": "2026-12-05T12:00:00.000+0000", "agent": {"name": "ws-01"}, "id": "1",
+           "decoder": {"name": "sca"}, "location": "sca", "data": {"sca": {"type": "check"}}}
+    sysc = dict(sca, id="2", decoder={"name": "syscollector"}, location="syscollector")
+    e1, e2 = normalize(sca, fm), normalize(sysc, fm)
+    assert (e1.source_type, e1.event_kind) == ("wazuh_inventory", "compliance_scan")
+    assert (e2.source_type, e2.event_kind) == ("wazuh_inventory", "inventory_scan")
+    apply_safety_override([e1, e2])
+    apply_noise_rules([e1, e2], load_noise_rules())
+    assert not e1.is_noise and not e2.is_noise

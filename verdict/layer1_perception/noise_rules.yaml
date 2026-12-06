@@ -24,6 +24,17 @@ rules:
     params:
       ports: [445, 135, 3389, 5985]
 
+  # NOT ENABLED ON PURPOSE: scheduled compliance (sca) / inventory (syscollector) snapshots.
+  # They are classified (source wazuh_inventory) but NOT flagged as noise, because the snapshots
+  # list running processes and open connections, so they can show attacker presence (a clean-run
+  # inventory scan listed an attack agent process and its C2 connection). Flagging them would
+  # hide that evidence. Enable only if a reviewer decides the risk is acceptable:
+  #  - id: scheduled-inventory-scan
+  #    description: "Scheduled compliance or inventory snapshot, not activity"
+  #    source_types: [wazuh_inventory]
+  #    match: all_events_of_source
+  #    override_soft_protection: true
+
   # Behaviour baseline: a process start whose program + command line was already seen
   # in an attack-free run is treated as normal. Needs no tool names and works on any
   # environment that has a clean run. High-severity alerts (level >= 10) are never flagged.
