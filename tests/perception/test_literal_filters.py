@@ -13,7 +13,6 @@ from verdict.layer1_perception.strict_query_guard import (
     StrictQueryGuard,
 )
 
-
 VALUES = [
     "or",
     "$env:TEMP",

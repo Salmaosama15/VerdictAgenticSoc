@@ -7,8 +7,8 @@ Uses Sara's actual APT29 evidence database.
 import os
 
 from verdict.layer1_perception.evidence_store import EvidenceStore
-from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 from verdict.layer1_perception.query_guard import QueryGuardError
+from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 
 DB_PATH = (
     os.environ["VERDICT_DB"]

@@ -9,7 +9,7 @@ Version 0.1: host/time retrieval and count-first.
 """
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from verdict.layer1_perception.query_guard import QueryGuardError
@@ -22,7 +22,7 @@ def to_utc(value):
 
     try:
         dt = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
+            value
         )
     except ValueError as exc:
         raise QueryGuardError("Invalid timestamp") from exc
@@ -32,7 +32,7 @@ def to_utc(value):
             "Timezone-aware timestamp required"
         )
 
-    return dt.astimezone(timezone.utc).strftime(
+    return dt.astimezone(UTC).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
 
@@ -292,11 +292,10 @@ def matches_query(payload, query_json):
         ):
             return 0
 
-    elif tool == "get_by_technique":
-        if not field_matches(
-            payload, "mitre", query["mitre_id"]
-        ):
-            return 0
+    elif tool == "get_by_technique" and not field_matches(
+        payload, "mitre", query["mitre_id"]
+    ):
+        return 0
 
     # All explicit filters must match.
     for field, expected in query.get("filters", {}).items():

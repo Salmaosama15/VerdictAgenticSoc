@@ -63,10 +63,21 @@ FIELD_PATHS = {
     "provider": (
         "data.win.system.providerName",
     ),
-    'net_src_port': ('data.src_port', 'data.win.eventdata.sourcePort'),
-    'net_dst_port': ('data.dest_port', 'data.win.eventdata.destinationPort'),
-    'net_protocol': ('data.proto', 'data.win.eventdata.protocol'),
-    'net_app_proto': ('data.app_proto',),
+    "net_src_port": (
+        "data.src_port",
+        "data.win.eventdata.sourcePort",
+    ),
+    "net_dst_port": (
+        "data.dest_port",
+        "data.win.eventdata.destinationPort",
+    ),
+    "net_protocol": (
+        "data.proto",
+        "data.win.eventdata.protocol",
+    ),
+    "net_app_proto": (
+        "data.app_proto",
+    ),
 }
 
 
@@ -77,12 +88,14 @@ def unpack_payload(payload):
         payload = json.loads(payload)
 
     if not isinstance(payload, dict):
-        raise ValueError("Invalid telemetry payload")
+        # Preserve the existing malformed-telemetry exception contract.
+        raise ValueError("Invalid telemetry payload")  # noqa: TRY004
 
     obj = payload.get("_source", payload)
 
     if not isinstance(obj, dict):
-        raise ValueError("Invalid telemetry wrapper")
+        # Preserve the existing malformed-telemetry exception contract.
+        raise ValueError("Invalid telemetry wrapper")  # noqa: TRY004
 
     return obj
 

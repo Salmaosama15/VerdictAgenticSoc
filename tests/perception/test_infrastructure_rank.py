@@ -1,12 +1,9 @@
 
 """Tests for infrastructure-aware ranking."""
 from verdict.layer1_perception.cross_host import HostInventory
-
-from verdict.layer1_perception.infrastructure_rank import (
-    discover_ranked_candidates,
-)
 from verdict.layer1_perception.infrastructure_rank import (
     classify_evidence,
+    discover_ranked_candidates,
     rank_candidates,
 )
 

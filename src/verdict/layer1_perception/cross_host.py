@@ -190,7 +190,7 @@ from datetime import datetime
 def parse_timestamp(value):
 
     dt = datetime.fromisoformat(
-        value.replace("Z", "+00:00")
+        value
     )
 
     if dt.tzinfo is None:

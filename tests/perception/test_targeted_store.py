@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 
 from verdict.layer1_perception.evidence_store import TargetedEvidenceStore
-from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 from verdict.layer1_perception.query_guard import QueryGuardError
+from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 
 
 class TargetedStoreTests(unittest.TestCase):

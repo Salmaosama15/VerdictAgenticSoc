@@ -8,7 +8,6 @@ from verdict.layer1_perception.strict_query_guard import (
     validate_scoped_query,
 )
 
-
 HOSTS = {"host-a", "host-b"}
 
 START = "2026-01-01T10:00:00Z"

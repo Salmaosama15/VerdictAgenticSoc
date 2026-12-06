@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_tools import FIELD_PATHS
 
-
 MAX_ROWS = 200
 MAX_WINDOW_SECONDS = 7200
 MAX_FILTERS = 10

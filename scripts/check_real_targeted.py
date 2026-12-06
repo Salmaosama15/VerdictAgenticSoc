@@ -10,8 +10,8 @@ No external LLM calls.
 import os
 
 from verdict.layer1_perception.evidence_store import TargetedEvidenceStore
-from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 from verdict.layer1_perception.query_tools import extract_field
+from verdict.layer1_perception.strict_query_guard import StrictQueryGuard
 
 DB_PATH = (
     os.environ["VERDICT_DB"]

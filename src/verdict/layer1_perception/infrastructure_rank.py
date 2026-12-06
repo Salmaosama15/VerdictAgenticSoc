@@ -1,11 +1,10 @@
 
 """NOna infrastructure-aware candidate prioritization."""
 
-from verdict.layer1_perception.query_tools import extract_field
-
 from verdict.layer1_perception.cross_host import (
     discover_candidates,
 )
+from verdict.layer1_perception.query_tools import extract_field
 
 INFRASTRUCTURE_PROTOCOLS = frozenset({
     "dns",
