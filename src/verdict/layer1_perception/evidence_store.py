@@ -12,6 +12,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+from verdict.layer1_perception.cross_host import normalize_ip
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.strict_query_guard import validate_scoped_query
 
@@ -250,6 +251,11 @@ def field_matches(payload, field, expected):
         expected if isinstance(expected, list)
         else [expected]
     )
+
+    if field in {"net_src", "net_dst"}:
+        # Match equivalent IPv4 / IPv4-mapped IPv6 spellings, not arbitrary substrings.
+        actual = [normalize_ip(value) or value for value in actual]
+        expected = [normalize_ip(value) or value for value in expected]
 
     return any(
         str(a).casefold() == str(b).casefold()

@@ -2,6 +2,7 @@
 """NOna infrastructure-aware candidate prioritization."""
 
 from verdict.layer1_perception.cross_host import (
+    authentication_context,
     discover_candidates,
 )
 from verdict.layer1_perception.query_tools import extract_field
@@ -58,7 +59,8 @@ def classify_evidence(payload):
         context = "infrastructure"
 
     elif (
-        event_types & OTHER_EVENT_TYPES
+        authentication_context(payload) in {"remote_logon", "kerberos", "explicit_credentials"}
+        or event_types & OTHER_EVENT_TYPES
         or applications - {
             "unknown",
             "failed",

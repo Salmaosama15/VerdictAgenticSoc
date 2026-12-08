@@ -9,6 +9,7 @@ access ground truth or depend on attack names.
 """
 
 import ipaddress
+import re
 from collections import defaultdict
 
 from verdict.layer1_perception.query_tools import extract_field, unpack_payload
@@ -37,6 +38,41 @@ def normalize_ip(value):
         return None
 
 
+SECURITY_PROVIDER = "microsoft-windows-security-auditing"
+
+
+def authentication_context(payload):
+    """Recognize provider-qualified authentication evidence, not attack labels."""
+    providers = {str(v).casefold() for v in extract_field(payload, "provider")}
+    ids = {str(v) for v in extract_field(payload, "windows_event_id")}
+    types = {str(v) for v in extract_field(payload, "logon_type")}
+    if providers != {SECURITY_PROVIDER}:
+        return None
+    if ids in ({"4624"}, {"4625"}):
+        return "remote_logon" if types in ({"3"}, {"10"}) else "local_or_unknown_logon"
+    if ids in ({"4768"}, {"4769"}):
+        return "kerberos"
+    if ids == {"4648"}:
+        return "explicit_credentials"
+    return None
+
+
+def normalize_alias(value):
+    """Only exact, explicitly verified DNS/NetBIOS-style host labels."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().casefold()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", value):
+        return None
+    if value in {"localhost", "unknown", "none", "null"}:
+        return None
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    return None
+
+
 class HostInventory:
     """
     Host identities supplied by trusted configuration
@@ -54,6 +90,7 @@ class HostInventory:
         }
 
         self.ip_to_hosts = defaultdict(set)
+        self.alias_to_hosts = defaultdict(set)
 
     def register(self, host, address):
 
@@ -84,6 +121,46 @@ class HostInventory:
             return None
 
         return next(iter(hosts))
+
+    def register_alias(self, host, alias):
+        host = host.strip().lower()
+        alias = normalize_alias(alias)
+        if host not in self.authorized_hosts or alias is None:
+            return False
+        self.alias_to_hosts[alias].add(host)
+        return True
+
+    def resolve_alias(self, alias):
+        hosts = self.alias_to_hosts.get(normalize_alias(alias), set())
+        return next(iter(hosts)) if len(hosts) == 1 else None
+
+
+def peer_references(payload, inventory):
+    """Return only known, non-conflicting identity references."""
+    auth = authentication_context(payload)
+    if auth == "local_or_unknown_logon":
+        return []
+    references = []
+    for field in ("net_src", "net_dst"):
+        for value in extract_field(payload, field):
+            peer = inventory.resolve(value)
+            if peer is not None:
+                references.append((field, normalize_ip(value), peer))
+    if auth == "remote_logon":
+        for value in extract_field(payload, "auth_workstation"):
+            peer = inventory.resolve_alias(value)
+            if peer is not None:
+                references.append(("auth_workstation", normalize_alias(value), peer))
+        # Remote logon source addresses and workstation labels should agree.
+        if len({peer for field, _, peer in references if field != "net_dst"}) > 1:
+            return []
+        if any(len(inventory.ip_to_hosts.get(normalize_ip(v), set())) > 1
+               for v in extract_field(payload, "net_src")):
+            return []
+        if any(len(inventory.alias_to_hosts.get(normalize_alias(v), set())) > 1
+               for v in extract_field(payload, "auth_workstation")):
+            return []
+    return references
 
 
 def discover_candidates(events, inventory):
@@ -116,45 +193,31 @@ def discover_candidates(events, inventory):
 
         payload = unpack_payload(event["payload"])
 
-        for field in ("net_src", "net_dst"):
-
-            for address in extract_field(payload, field):
-
-                related_host = inventory.resolve(address)
-
-                if related_host is None:
-                    continue
-
-                if related_host == host:
-                    continue
-
-                key = (host, related_host)
-
-                if key not in candidates:
-
-                    candidates[key] = {
-                        "observed_on": host,
-                        "candidate_host": related_host,
-                        "status": "unverified",
-                        "evidence_ids": set(),
-                        "observations": [],
-                    }
-
-                candidate = candidates[key]
-
-                observation = {
-                    "event_id": event_id,
-                    "timestamp": timestamp,
-                    "field": field,
-                    "address": normalize_ip(address),
+        for field, value, related_host in peer_references(payload, inventory):
+            if related_host == host:
+                continue
+            key = (host, related_host)
+            if key not in candidates:
+                candidates[key] = {
+                    "observed_on": host,
+                    "candidate_host": related_host,
+                    "status": "unverified",
+                    "evidence_ids": set(),
+                    "observations": [],
                 }
-
-                candidate["evidence_ids"].add(event_id)
-
-                if observation not in candidate["observations"]:
-                    candidate["observations"].append(
-                        observation
-                    )
+            candidate = candidates[key]
+            observation = {
+                "event_id": event_id,
+                "timestamp": timestamp,
+                "field": field,
+                "address": value if field != "auth_workstation" else None,
+                "evidence_kind": authentication_context(payload) or "network_reference",
+            }
+            if field == "auth_workstation":
+                observation["identity_alias"] = value
+            candidate["evidence_ids"].add(event_id)
+            if observation not in candidate["observations"]:
+                candidate["observations"].append(observation)
 
     results = []
 

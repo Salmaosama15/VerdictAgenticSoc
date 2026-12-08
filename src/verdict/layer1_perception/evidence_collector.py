@@ -4,7 +4,7 @@ import sqlite3
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-from verdict.layer1_perception.cross_host import HostInventory
+from verdict.layer1_perception.cross_host import HostInventory, peer_references
 from verdict.layer1_perception.deterministic_planner import select_queries
 from verdict.layer1_perception.evidence_queries import build_library_query
 from verdict.layer1_perception.gap_registry import GapRegistry
@@ -120,6 +120,7 @@ class EvidenceCollector:
         self.audit = []
         self.provenance = {}
         self.retrieved_evidence = {}
+        self.withheld_event_ids = set()
         self.initial_evidence = self._prepare_initial_events(initial_events)
         self.seen_event_ids.update(self.initial_evidence)
         self.pivots_left = pivot_budget
@@ -137,6 +138,9 @@ class EvidenceCollector:
             for address, mapped_hosts in inventory.ip_to_hosts.items():
                 for host in mapped_hosts:
                     self.inventory.register(host, address)
+            for alias, mapped_hosts in inventory.alias_to_hosts.items():
+                for host in mapped_hosts:
+                    self.inventory.register_alias(host, alias)
 
     def _prepare_initial_events(self, events):
         """Accept already-ingested raw evidence only from a trusted incident caller."""
@@ -181,11 +185,15 @@ class EvidenceCollector:
         )
 
     def _context(self, gap_id, step=1):
+        incident_evidence = {
+            key: row for key, row in self.retrieved_evidence.items()
+            if key not in self.withheld_event_ids and row["host"] in self.active_hosts
+        }
         summary = summarize_context(
-            self.initial_evidence, self.retrieved_evidence, self.audit, self.active_hosts
+            self.initial_evidence, incident_evidence, self.audit, self.active_hosts
         )
         semantic, references = aggregate_evidence(
-            {**self.initial_evidence, **self.retrieved_evidence}, self.active_hosts
+            {**self.initial_evidence, **incident_evidence}, self.active_hosts
         )
         summary["semantic_groups"] = semantic
         self.context_references[len(self.audit)] = references
@@ -385,67 +393,99 @@ class EvidenceCollector:
             if self.inventory.resolve(address) == host
         )[:20]
 
-    def _pivot_window(self, candidate):
-        """Choose an evidenced timestamp, prioritizing security signals over volume."""
-
+    def _pivot_windows(self, candidate):
+        """Prefer security-relevant anchors and consider distinct bounded windows."""
         def key(observation):
             event_id = observation["event_id"]
             evidence = self.retrieved_evidence.get(event_id, self.initial_evidence.get(event_id))
-            signal = classify_evidence(evidence["payload"])["security_signal"]
-            return (not signal, observation["timestamp"], observation["event_id"])
+            classification = classify_evidence(evidence["payload"])
+            return (
+                not classification["security_signal"],
+                classification["context"] == "infrastructure",
+                observation["timestamp"], event_id,
+            )
 
-        anchor = min(candidate["observations"], key=key)
-        center = datetime.fromisoformat(anchor["timestamp"])
-        start = max(datetime.fromisoformat(self.guard.scope_start), center - timedelta(seconds=60))
-        end = min(datetime.fromisoformat(self.guard.scope_end), center + timedelta(seconds=60))
-        return anchor, start.isoformat(), end.isoformat()
+        windows = []
+        for anchor in sorted(candidate["observations"], key=key):
+            center = datetime.fromisoformat(anchor["timestamp"])
+            start = max(datetime.fromisoformat(self.guard.scope_start), center - timedelta(seconds=60))
+            end = min(datetime.fromisoformat(self.guard.scope_end), center + timedelta(seconds=60))
+            if any(start <= prior_end and end >= prior_start for _, prior_start, prior_end in windows):
+                continue
+            windows.append((anchor, start, end))
+            if len(windows) == 3:
+                break
+        return windows
 
     def _try_pivot(self, candidate, iteration, new_events):
         source = candidate["observed_on"]
         target = candidate["candidate_host"]
         addresses = self._peer_addresses(source)
-        if not addresses:
+        aliases = sorted(
+            alias for alias in self.inventory.alias_to_hosts
+            if self.inventory.resolve_alias(alias) == source
+        )[:20]
+        requests = []
+        if addresses:
+            requests.extend((field, {field: addresses}) for field in ("net_src", "net_dst"))
+        if aliases:
+            requests.append(("auth_workstation", {
+                "auth_workstation": aliases,
+                "provider": "Microsoft-Windows-Security-Auditing",
+                "windows_event_id": ["4624", "4625"],
+                "logon_type": ["3", "10"],
+            }))
+        if not requests:
             return "no_unique_peer_address"
-        anchor, start, end = self._pivot_window(candidate)
         self.attempted_pairs.add((source, target))
-        # Temporarily permit this evidence-supported host within the trusted allowlist.
-        # Use the same guard instance; never reset duplicate or budget state.
+        # Same guard and budgets; temporary permission only for trusted candidate.
         self.guard.authorized_hosts.add(target)
         try:
-            for field in ("net_src", "net_dst"):
-                if self._exhausted() or self.pivots_left <= 0:
-                    break
-                audit_start = len(self.audit)
-                self._retrieve(
-                    {
-                        "tool": "get_events",
-                        "host": target,
-                        "start": start,
-                        "end": end,
-                        "source": "wazuh",
-                        "filters": {field: addresses},
-                        "limit": MAX_ROWS,
-                    },
-                    None,
-                    iteration,
-                    "pivot",
-                    new_events,
-                )
-                entries = self.audit[audit_start:]
-                for entry in entries:
-                    entry.update(
-                        observed_on=source,
-                        candidate_host=target,
-                        anchor_event_id=anchor["event_id"],
-                        anchor_timestamp=anchor["timestamp"],
-                        supporting_event_ids=list(candidate["evidence_ids"]),
-                        peer_field=field,
+            for anchor, start, end in self._pivot_windows(candidate):
+                for field, filters in requests:
+                    if self._exhausted() or self.pivots_left <= 0:
+                        return "no_related_telemetry_returned"
+                    audit_start = len(self.audit)
+                    pivot_events = []
+                    self._retrieve(
+                        {
+                            "tool": "get_events", "host": target,
+                            "start": start.isoformat(), "end": end.isoformat(),
+                            "source": "wazuh", "filters": filters, "limit": MAX_ROWS,
+                        },
+                        None, iteration, "pivot", pivot_events,
                     )
-                if any(entry.get("returned_count", 0) > 0 for entry in entries):
-                    # A reciprocal telemetry reference is not proof of compromise.
-                    self.active_hosts = self.active_hosts | {target}
-                    self.pivoted.add(target)
-                    return "related_telemetry_found"
+                    entries = self.audit[audit_start:]
+                    for entry in entries:
+                        entry.update(
+                            observed_on=source, candidate_host=target,
+                            anchor_event_id=anchor["event_id"],
+                            anchor_timestamp=anchor["timestamp"],
+                            supporting_event_ids=list(candidate["evidence_ids"]),
+                            peer_field=field,
+                        )
+                    returned_ids = {
+                        event_id for entry in entries
+                        for event_id in entry.get("returned_event_ids", [])
+                    }
+                    supported = {
+                        event_id for event_id in returned_ids
+                        if any(peer == source for _, _, peer in peer_references(
+                            self.retrieved_evidence[event_id]["payload"], self.inventory
+                        ))
+                    }
+                    withheld = returned_ids - supported
+                    self.withheld_event_ids.update(withheld)
+                    for entry in entries:
+                        entry["withheld_event_ids"] = sorted(
+                            withheld.intersection(entry.get("returned_event_ids", []))
+                        )
+                    if supported:
+                        new_events.extend(e for e in pivot_events if e["event_id"] in supported)
+                        # Related telemetry is not proof of compromise.
+                        self.active_hosts = self.active_hosts | {target}
+                        self.pivoted.add(target)
+                        return "related_telemetry_found"
         finally:
             if target not in self.active_hosts:
                 self.guard.authorized_hosts.discard(target)
@@ -454,7 +494,8 @@ class EvidenceCollector:
     def _pivot(self, iteration, new_events):
         if self.inventory is None:
             return [], []
-        evidence = {**self.initial_evidence, **self.retrieved_evidence}
+        evidence = {key: row for key, row in {**self.initial_evidence, **self.retrieved_evidence}.items()
+                    if key not in self.withheld_event_ids and row["host"] in self.active_hosts}
         candidates = discover_ranked_candidates(evidence, self.inventory)
         added = []
         # Snapshot the candidates before querying: no recursive expansion in this call.

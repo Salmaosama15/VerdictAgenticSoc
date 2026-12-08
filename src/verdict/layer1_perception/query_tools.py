@@ -40,6 +40,12 @@ FIELD_PATHS = {
         "data.win.eventdata.sourceIp",
         "data.win.eventdata.ipAddress",
     ),
+    "auth_workstation": (
+        "data.win.eventdata.workstationName",
+    ),
+    "logon_type": (
+        "data.win.eventdata.logonType",
+    ),
     "user": (
         "data.win.eventdata.user",
         "data.win.eventdata.targetUserName",
