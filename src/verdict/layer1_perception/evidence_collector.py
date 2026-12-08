@@ -12,6 +12,10 @@ from verdict.layer1_perception.infrastructure_rank import (
     classify_evidence,
     discover_ranked_candidates,
 )
+from verdict.layer1_perception.investigation_context import (
+    library_query_name,
+    summarize_context,
+)
 from verdict.layer1_perception.planner_contract import PlannerContext
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_planner import propose_plan
@@ -169,6 +173,10 @@ class EvidenceCollector:
             open_gap_ids=(gap_id,),
             remaining_queries=self.guard.budget,
             remaining_attempts=self.guard.attempts_left,
+            remaining_rows=self.rows_left,
+            evidence_context=summarize_context(
+                self.initial_evidence, self.retrieved_evidence, self.audit, self.active_hosts
+            ),
         )
 
     def _record(self, gap_id, iteration, method, status, **details):
@@ -200,7 +208,9 @@ class EvidenceCollector:
             index = self._record(gap_id, iteration, method, "query_rejected", **details)
             return False, None, index
         try:
-            result = self.store.retrieve(approved)
+            # IDs alone are not sufficient: their payload may still be needed for context.
+            known = self.initial_evidence.keys() | self.retrieved_evidence.keys()
+            result = self.store.retrieve(approved, known_event_ids=known)
         except (QueryGuardError, sqlite3.Error):
             index = self._record(gap_id, iteration, method, "retrieval_error", **details)
             return False, approved, index
@@ -214,9 +224,13 @@ class EvidenceCollector:
             result["status"],
             host=approved["host"],
             tool=approved["tool"],
+            query_name=library_query_name(approved),
+            filter_fields=sorted(approved["filters"]),
             start=approved["start"],
             end=approved["end"],
             matched_count=result["matched_count"],
+            total_matched_count=result.get("total_matched_count", result["matched_count"]),
+            known_matched_count=result.get("known_matched_count", 0),
             returned_count=result["returned_count"],
             returned_event_ids=[event["event_id"] for event in events],
             query_signature=self.guard.trail[-1]["signature"],
@@ -260,6 +274,8 @@ class EvidenceCollector:
             "original_start": approved["start"],
             "original_end": approved["end"],
             "original_matched_count": self.audit[index]["matched_count"],
+            "original_total_matched_count": self.audit[index]["total_matched_count"],
+            "original_known_matched_count": self.audit[index]["known_matched_count"],
             "child_audit_indices": [],
             "uncovered_windows": [],
         }
@@ -291,7 +307,7 @@ class EvidenceCollector:
                 added = added or found
                 report["child_audit_indices"].append(child)
                 status = self.audit[child]["status"]
-                if status in ("success", "no_evidence"):
+                if status in ("success", "no_evidence", "no_new_evidence"):
                     continue
                 if status == "refinement_required":
                     pending.append((clean, child, depth, True))

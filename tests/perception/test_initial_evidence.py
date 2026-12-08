@@ -76,7 +76,9 @@ def test_initial_evidence_is_not_returned_again(setup):
     result = collector.collect_raw("inc", ["host-a"], ["Need high severity events"], 1)
     assert result["initial_evidence_ids"] == ["seed"]
     assert [e["event_id"] for e in result["raw_events"]] == ["related"]
-    assert result["remaining_rows"] == 998
+    assert result["remaining_rows"] == 999
+    assert result["audit"][0]["status"] == "no_new_evidence"
+    assert result["audit"][0]["known_matched_count"] == 1
 
 
 @pytest.mark.parametrize("changes", [

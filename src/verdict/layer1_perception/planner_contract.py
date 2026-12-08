@@ -1,4 +1,4 @@
-﻿"""Validation contract for NOna investigation plans."""
+"""Validation contract for NOna investigation plans."""
 
 from dataclasses import dataclass
 
@@ -27,6 +27,8 @@ class PlannerContext:
     open_gap_ids: tuple[str, ...]
     remaining_queries: int
     remaining_attempts: int
+    remaining_rows: int | None = None
+    evidence_context: dict | None = None
 
     @property
     def exhausted(self):
@@ -35,6 +37,7 @@ class PlannerContext:
         return (
             self.remaining_queries <= 0
             or self.remaining_attempts <= 0
+            or (self.remaining_rows is not None and self.remaining_rows <= 0)
         )
 
 

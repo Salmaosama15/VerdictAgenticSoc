@@ -1,4 +1,4 @@
-﻿"""Optional LLM evidence planner using an injected shared client."""
+"""Optional LLM evidence planner using an injected shared client."""
 
 import json
 from dataclasses import replace
@@ -47,6 +47,10 @@ Rules:
 - Each query window must be at most two hours.
 - Request no more than 200 results.
 - Do not generate SQL or shell commands.
+- Use the supplied evidence summary and recent query outcomes to avoid repetition.
+- Known evidence counts are not proof of complete coverage or gap resolution.
+- If a previous query returned no new evidence, consider a genuinely different relevant request.
+- Query history is bounded and may omit older requests; the guard still enforces duplicates.
 - Do not claim that a gap is resolved.
 - Do not invent hosts, events, or evidence.
 - Do not change investigation permissions.
@@ -115,6 +119,11 @@ def propose_plan(
         ],
         "approved_filter_fields": sorted(FIELD_PATHS),
     }
+
+    if context.remaining_rows is not None:
+        payload["remaining_rows"] = context.remaining_rows
+    if context.evidence_context is not None:
+        payload["evidence_context"] = context.evidence_context
 
     restricted_context = replace(
         context,

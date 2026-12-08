@@ -151,30 +151,45 @@ class EvidenceStore:
 
         return where, params, limit
 
-    def retrieve(self, query):
-        """
-        Count first, then retrieve only when
-        the result fits the approved limit.
+    def retrieve(self, query, *, known_event_ids=()):
+        """Count novel matches before returning payloads; IDs are trusted caller state.
+
+        The query contract is unchanged. Exclusions cannot be supplied by the planner.
+        matched_count counts novel matches; total_matched_count includes known matches.
         """
         where, params, limit = self._prepare(query)
+        if isinstance(known_event_ids, (str, bytes)):
+            raise QueryGuardError("Expected a collection of known evidence IDs")
+        known = frozenset(known_event_ids)
+        if any(not isinstance(item, str) or not item for item in known):
+            raise QueryGuardError("Invalid known evidence ID")
 
         conn = self._connect()
 
         try:
             # Count and retrieval use the same snapshot.
             conn.execute("BEGIN")
-
-            count = conn.execute(
-                "SELECT COUNT(*) " + where,
-                params,
-            ).fetchone()[0]
+            metadata = {}
+            if known:
+                # A membership function avoids SQL interpolation and variable limits.
+                conn.create_function("is_known_event", 1, known.__contains__, deterministic=True)
+                total, excluded = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(is_known_event(event_id)), 0) " + where,
+                    params,
+                ).fetchone()
+                count = total - excluded
+                metadata = {"total_matched_count": total, "known_matched_count": excluded}
+                where += " AND is_known_event(event_id) = 0"
+            else:
+                count = conn.execute("SELECT COUNT(*) " + where, params).fetchone()[0]
 
             if count == 0:
                 return {
-                    "status": "no_evidence",
+                    "status": "no_new_evidence" if metadata.get("known_matched_count") else "no_evidence",
                     "matched_count": 0,
                     "returned_count": 0,
                     "events": [],
+                    **metadata,
                 }
 
             if count > limit:
@@ -184,6 +199,7 @@ class EvidenceStore:
                     "returned_count": 0,
                     "limit": limit,
                     "events": [],
+                    **metadata,
                 }
 
             rows = conn.execute(
@@ -201,6 +217,7 @@ class EvidenceStore:
                 "matched_count": count,
                 "returned_count": len(events),
                 "events": events,
+                **metadata,
             }
 
         finally:
