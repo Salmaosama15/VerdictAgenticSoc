@@ -156,7 +156,9 @@ class Client:
 def test_planner_receives_initial_and_previous_context(tmp_path):
     seed = event("private-seed-id")
     client = Client()
-    instance = collector(make_store(tmp_path, [seed]), client=client, initial_events=[seed])
+    instance = collector(
+        make_store(tmp_path, [seed]), client=client, initial_events=[seed], max_plan_steps=1
+    )
     run(instance)
     run(instance, iteration=2)
     first, second = client.payloads

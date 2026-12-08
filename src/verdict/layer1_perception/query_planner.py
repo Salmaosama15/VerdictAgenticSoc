@@ -51,6 +51,8 @@ Rules:
 - Known evidence counts are not proof of complete coverage or gap resolution.
 - If a previous query returned no new evidence, consider a genuinely different relevant request.
 - Query history is bounded and may omit older requests; the guard still enforces duplicates.
+- If a request was rejected, use a different valid request or stop.
+- If there is no justified additional query, stop rather than guessing.
 - Do not claim that a gap is resolved.
 - Do not invent hosts, events, or evidence.
 - Do not change investigation permissions.
@@ -124,6 +126,11 @@ def propose_plan(
         payload["remaining_rows"] = context.remaining_rows
     if context.evidence_context is not None:
         payload["evidence_context"] = context.evidence_context
+
+    if context.planning_step is not None:
+        payload["planning_step"] = context.planning_step
+    if context.remaining_planner_steps is not None:
+        payload["remaining_planner_steps"] = context.remaining_planner_steps
 
     restricted_context = replace(
         context,

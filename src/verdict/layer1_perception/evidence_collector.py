@@ -50,6 +50,7 @@ class EvidenceCollector:
         attempt_budget=30,
         row_budget=1000,
         planner_budget=5,
+        max_plan_steps=3,
         inventory=None,
         pivot_budget=6,
         max_pivot_hosts=3,
@@ -62,6 +63,9 @@ class EvidenceCollector:
             raise ValueError("Invalid row budget")
         if type(planner_budget) is not int or planner_budget < 0:
             raise ValueError("Invalid planner budget")
+        if type(max_plan_steps) is not int or not 1 <= max_plan_steps <= 5:
+            raise ValueError("Invalid per-gap planning step limit")
+        self.max_plan_steps = max_plan_steps
         if type(pivot_budget) is not int or pivot_budget < 0:
             raise ValueError("Invalid pivot budget")
         if type(max_pivot_hosts) is not int or max_pivot_hosts < 0:
@@ -164,7 +168,7 @@ class EvidenceCollector:
             or self.rows_left <= 0
         )
 
-    def _context(self, gap_id):
+    def _context(self, gap_id, step=1):
         return PlannerContext(
             incident_id=self.incident_id,
             authorized_hosts=tuple(sorted(self.active_hosts)),
@@ -174,6 +178,8 @@ class EvidenceCollector:
             remaining_queries=self.guard.budget,
             remaining_attempts=self.guard.attempts_left,
             remaining_rows=self.rows_left,
+            planning_step=step,
+            remaining_planner_steps=min(self.plans_left, self.max_plan_steps - step),
             evidence_context=summarize_context(
                 self.initial_evidence, self.retrieved_evidence, self.audit, self.active_hosts
             ),
@@ -323,7 +329,11 @@ class EvidenceCollector:
         self.refinement_reports.append(report)
         return added
 
-    def _fallback(self, gap_id, description, iteration, new_events):
+    @staticmethod
+    def _query_identity(query):
+        return {key: value for key, value in query.items() if key != "limit"}
+
+    def _fallback(self, gap_id, description, iteration, new_events, attempted=()):
         for host in sorted(self.active_hosts):
             for name in select_queries(description):
                 if self._exhausted():
@@ -340,6 +350,12 @@ class EvidenceCollector:
                     self.guard.scope_start,
                     self.guard.scope_end,
                 )
+                if self._query_identity(query) in attempted:
+                    self._record(
+                        gap_id, iteration, "planner", "fallback_already_attempted",
+                        host=host, query_name=name,
+                    )
+                    continue
                 if self._retrieve(query, gap_id, iteration, "fallback", new_events):
                     return
 
@@ -448,6 +464,44 @@ class EvidenceCollector:
             candidate["pivot_status"] = status
         return candidates, added
 
+    def _investigate_gap(self, gap_id, description, iteration, new_events):
+        """Replan after no progress, hand new evidence back for reassessment.
+
+        The per-gap step cap is subordinate to persistent incident budgets.
+        No retrieval outcome or model stop closes an evidence gap.
+        """
+        attempted = []
+        for step in range(1, self.max_plan_steps + 1):
+            if self._exhausted():
+                return
+            if (
+                self.client is None
+                or getattr(self.client, "external", True)
+                or self.plans_left <= 0
+            ):
+                break
+            self.plans_left -= 1
+            plan = propose_plan(self.client, self._context(gap_id, step), gap_id, description)
+            self._record(
+                gap_id, iteration, "planner",
+                "no_valid_plan" if plan is None else plan["action"], planning_step=step,
+            )
+            if plan is None:
+                break
+            if plan["action"] == "stop":
+                self._record(gap_id, iteration, "planner", plan["reason"], planning_step=step)
+                return
+            query = plan["query"]
+            identity = self._query_identity(query)
+            attempted.append(identity)
+            if self._retrieve(query, gap_id, iteration, "llm", new_events):
+                return
+            # The next proposal observes the current retrieval audit and evidence summary.
+        else:
+            self._record(gap_id, iteration, "planner", "planning_step_limit_reached")
+        if not self._exhausted():
+            self._fallback(gap_id, description, iteration, new_events, attempted=attempted)
+
     def collect_raw(self, incident_id, hosts, missing_evidence, iteration):
         """Collect raw rows with persistent limits and conservative gap handling."""
         if incident_id != self.incident_id:
@@ -465,23 +519,7 @@ class EvidenceCollector:
         for gap_id, description in gaps.items():
             if self._exhausted():
                 break
-            plan = None
-            if self.client is not None and self.plans_left > 0:
-                self.plans_left -= 1
-                plan = propose_plan(self.client, self._context(gap_id), gap_id, description)
-                self._record(
-                    gap_id,
-                    iteration,
-                    "planner",
-                    "no_valid_plan" if plan is None else plan["action"],
-                )
-            if plan is not None:
-                if plan["action"] == "stop":
-                    self._record(gap_id, iteration, "planner", plan["reason"])
-                    continue
-                if self._retrieve(plan["query"], gap_id, iteration, "llm", new_events):
-                    continue
-            self._fallback(gap_id, description, iteration, new_events)
+            self._investigate_gap(gap_id, description, iteration, new_events)
 
         candidates, added_hosts = self._pivot(iteration, new_events) if gaps else ([], [])
         return {

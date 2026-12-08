@@ -29,6 +29,8 @@ class PlannerContext:
     remaining_attempts: int
     remaining_rows: int | None = None
     evidence_context: dict | None = None
+    planning_step: int | None = None
+    remaining_planner_steps: int | None = None
 
     @property
     def exhausted(self):
