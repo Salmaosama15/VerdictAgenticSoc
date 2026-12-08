@@ -6,6 +6,7 @@ from dataclasses import replace
 from verdict.layer1_perception.evidence_queries import library_catalog
 from verdict.layer1_perception.planner_contract import validate_plan
 from verdict.layer1_perception.query_tools import FIELD_PATHS
+from verdict.layer1_perception.shared_planner_client import PlannerConfigurationError
 
 MAX_GAP_LENGTH = 1024
 
@@ -48,6 +49,8 @@ Rules:
 - Request no more than 200 results.
 - Do not generate SQL or shell commands.
 - Use the supplied evidence summary and recent query outcomes to avoid repetition.
+- Use semantic groups as observed event categories and time ranges, not proof of causation.
+- Group references are local labels; do not invent IDs or use group labels as query filters.
 - Known evidence counts are not proof of complete coverage or gap resolution.
 - If a previous query returned no new evidence, consider a genuinely different relevant request.
 - Query history is bounded and may omit older requests; the guard still enforces duplicates.
@@ -149,6 +152,8 @@ def propose_plan(
             restricted_context,
         )
 
+    except PlannerConfigurationError:
+        raise
     except Exception:  # noqa: BLE001
         # External dependency or invalid proposal.
         # Do not log potentially sensitive response contents.

@@ -20,6 +20,12 @@ from verdict.layer1_perception.planner_contract import PlannerContext
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_planner import propose_plan
 from verdict.layer1_perception.query_tools import unpack_payload
+from verdict.layer1_perception.semantic_context import aggregate_evidence
+from verdict.layer1_perception.shared_planner_client import (
+    PlannerConfigurationError,
+    usage_delta,
+    usage_snapshot,
+)
 from verdict.layer1_perception.strict_query_guard import (
     MAX_ROWS,
     StrictQueryGuard,
@@ -46,6 +52,7 @@ class EvidenceCollector:
         initial_event_ids=(),
         initial_events=(),
         client=None,
+        allow_external_planner=False,
         query_budget=20,
         attempt_budget=30,
         row_budget=1000,
@@ -80,6 +87,11 @@ class EvidenceCollector:
         self.store = store
         self.incident_id = incident_id
         self.client = client
+        if type(allow_external_planner) is not bool:
+            raise ValueError("External planner permission must be boolean")
+        self.allow_external_planner = allow_external_planner
+        self.context_references = {}
+        self.planner_usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
         self.active_hosts = frozenset(h.strip().lower() for h in initial_hosts)
         if not self.active_hosts or not self.active_hosts <= store.authorized_hosts:
             raise QueryGuardError("Invalid initial incident hosts")
@@ -169,6 +181,14 @@ class EvidenceCollector:
         )
 
     def _context(self, gap_id, step=1):
+        summary = summarize_context(
+            self.initial_evidence, self.retrieved_evidence, self.audit, self.active_hosts
+        )
+        semantic, references = aggregate_evidence(
+            {**self.initial_evidence, **self.retrieved_evidence}, self.active_hosts
+        )
+        summary["semantic_groups"] = semantic
+        self.context_references[len(self.audit)] = references
         return PlannerContext(
             incident_id=self.incident_id,
             authorized_hosts=tuple(sorted(self.active_hosts)),
@@ -180,9 +200,7 @@ class EvidenceCollector:
             remaining_rows=self.rows_left,
             planning_step=step,
             remaining_planner_steps=min(self.plans_left, self.max_plan_steps - step),
-            evidence_context=summarize_context(
-                self.initial_evidence, self.retrieved_evidence, self.audit, self.active_hosts
-            ),
+            evidence_context=summary,
         )
 
     def _record(self, gap_id, iteration, method, status, **details):
@@ -476,15 +494,28 @@ class EvidenceCollector:
                 return
             if (
                 self.client is None
-                or getattr(self.client, "external", True)
+                or (getattr(self.client, "external", True) and not self.allow_external_planner)
                 or self.plans_left <= 0
             ):
                 break
             self.plans_left -= 1
-            plan = propose_plan(self.client, self._context(gap_id, step), gap_id, description)
+            before = usage_snapshot(self.client)
+            try:
+                plan = propose_plan(
+                    self.client, self._context(gap_id, step), gap_id, description,
+                    allow_external=self.allow_external_planner,
+                )
+            except PlannerConfigurationError:
+                self._record(gap_id, iteration, "planner", "configuration_error", planning_step=step)
+                raise
+            finally:
+                delta = usage_delta(before, usage_snapshot(self.client))
+                for key, amount in delta.items():
+                    self.planner_usage[key] += amount
             self._record(
                 gap_id, iteration, "planner",
                 "no_valid_plan" if plan is None else plan["action"], planning_step=step,
+                provider_usage=delta,
             )
             if plan is None:
                 break
@@ -536,6 +567,10 @@ class EvidenceCollector:
             "remaining_attempts": self.guard.attempts_left,
             "remaining_rows": self.rows_left,
             "remaining_plans": self.plans_left,
+            "planner_usage": dict(self.planner_usage),
+            "context_references": {
+                index: refs for index, refs in self.context_references.items() if index >= audit_start
+            },
             "remaining_refinements": self.refinements_left,
             "refinement_reports": self.refinement_reports[refinement_start:],
         }
