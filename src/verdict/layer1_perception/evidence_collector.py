@@ -1,4 +1,4 @@
-"""NOna: bounded per-incident raw evidence collection (stages 1 and 2)."""
+"""NOna: bounded per-incident raw evidence collection (including automatic refinement)."""
 
 import sqlite3
 from datetime import datetime, timedelta
@@ -15,6 +15,7 @@ from verdict.layer1_perception.planner_contract import PlannerContext
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_planner import propose_plan
 from verdict.layer1_perception.strict_query_guard import (
+    MAX_ROWS,
     StrictQueryGuard,
     validate_scoped_query,
 )
@@ -44,6 +45,8 @@ class EvidenceCollector:
         inventory=None,
         pivot_budget=6,
         max_pivot_hosts=3,
+        refinement_budget=8,
+        max_refinement_depth=4,
     ):
         if not isinstance(incident_id, str) or not incident_id.strip():
             raise ValueError("Incident identifier required")
@@ -55,6 +58,13 @@ class EvidenceCollector:
             raise ValueError("Invalid pivot budget")
         if type(max_pivot_hosts) is not int or max_pivot_hosts < 0:
             raise ValueError("Invalid pivot host limit")
+        if type(refinement_budget) is not int or refinement_budget < 0:
+            raise ValueError("Invalid refinement budget")
+        if type(max_refinement_depth) is not int or not 0 <= max_refinement_depth <= 8:
+            raise ValueError("Invalid refinement depth")
+        self.refinements_left = refinement_budget
+        self.max_refinement_depth = max_refinement_depth
+        self.refinement_reports = []
         self.store = store
         self.incident_id = incident_id
         self.client = client
@@ -132,21 +142,27 @@ class EvidenceCollector:
         self.audit.append(entry)
         return entry["audit_index"]
 
-    def _retrieve(self, query, gap_id, iteration, method, new_events):
-        if self._exhausted():
-            return False
+    def _can_retrieve(self, method):
+        return not self._exhausted() and (method != "pivot" or self.pivots_left > 0)
+
+    def _retrieve_once(self, query, gap_id, iteration, method, new_events, parent=None):
+        if not self._can_retrieve(method):
+            return False, None, None
+        if method == "pivot":
+            self.pivots_left -= 1
+        details = {} if parent is None else {"refines_audit_index": parent}
         request = dict(query)
         request["limit"] = min(request.get("limit", 200), self.rows_left)
         try:
             approved = self.guard.check(request)
         except QueryGuardError:
-            self._record(gap_id, iteration, method, "query_rejected")
-            return False
+            index = self._record(gap_id, iteration, method, "query_rejected", **details)
+            return False, None, index
         try:
             result = self.store.retrieve(approved)
         except (QueryGuardError, sqlite3.Error):
-            self._record(gap_id, iteration, method, "retrieval_error")
-            return False
+            index = self._record(gap_id, iteration, method, "retrieval_error", **details)
+            return False, approved, index
 
         events = result["events"]
         self.rows_left -= len(events)
@@ -163,6 +179,8 @@ class EvidenceCollector:
             returned_count=result["returned_count"],
             returned_event_ids=[event["event_id"] for event in events],
             query_signature=self.guard.trail[-1]["signature"],
+            approved_limit=approved["limit"],
+            **details,
         )
         added = False
         for event in events:
@@ -173,6 +191,79 @@ class EvidenceCollector:
                 self.seen_event_ids.add(event_id)
                 new_events.append(event)
                 added = True
+        return added, approved, audit_index
+
+    @staticmethod
+    def _split_query(query):
+        """Partition inclusive UTC microsecond timestamps without overlaps or omissions."""
+        start = datetime.fromisoformat(query["start"])
+        end = datetime.fromisoformat(query["end"])
+        middle = start + (end - start) // 2
+        right_start = middle + timedelta(microseconds=1)
+        # Avoid tiny windows that cannot meaningfully reduce dense timestamp clusters.
+        if min(middle - start, end - right_start) < timedelta(seconds=1):
+            return None
+        return (
+            {**query, "end": middle.isoformat()},
+            {**query, "start": right_start.isoformat()},
+        )
+
+    def _retrieve(self, query, gap_id, iteration, method, new_events):
+        added, approved, index = self._retrieve_once(
+            query, gap_id, iteration, method, new_events
+        )
+        if index is None or self.audit[index]["status"] != "refinement_required":
+            return added
+        report = {
+            "root_audit_index": index,
+            "original_start": approved["start"],
+            "original_end": approved["end"],
+            "original_matched_count": self.audit[index]["matched_count"],
+            "child_audit_indices": [],
+            "uncovered_windows": [],
+        }
+        # Each child keeps the approved source, host, filters and tool. Never enlarge scope.
+        pending = [(approved, index, 0, True)]
+        while pending:
+            request, parent, depth, needs_split = pending.pop()
+            reason = None
+            if needs_split:
+                count = self.audit[parent]["matched_count"]
+                parts = self._split_query(request)
+                if count > self.rows_left:
+                    reason = "insufficient_row_budget"
+                elif depth >= self.max_refinement_depth or parts is None:
+                    reason = "refinement_resolution_limit"
+                elif self.refinements_left <= 0 or not self._can_retrieve(method):
+                    reason = "refinement_budget_exhausted"
+                else:
+                    # Chronological depth-first traversal; the right half is not discarded.
+                    pending.extend((part, parent, depth + 1, False) for part in reversed(parts))
+                    continue
+            elif self.refinements_left <= 0 or not self._can_retrieve(method):
+                reason = "refinement_budget_exhausted"
+            else:
+                self.refinements_left -= 1
+                found, clean, child = self._retrieve_once(
+                    request, gap_id, iteration, method, new_events, parent=parent
+                )
+                added = added or found
+                report["child_audit_indices"].append(child)
+                status = self.audit[child]["status"]
+                if status in ("success", "no_evidence"):
+                    continue
+                if status == "refinement_required":
+                    pending.append((clean, child, depth, True))
+                    continue
+                reason = status
+            report["uncovered_windows"].append({
+                "start": request["start"], "end": request["end"], "reason": reason,
+            })
+        report["complete"] = not report["uncovered_windows"]
+        report["retrieved_count"] = sum(
+            self.audit[i].get("returned_count", 0) for i in report["child_audit_indices"]
+        )
+        self.refinement_reports.append(report)
         return added
 
     def _fallback(self, gap_id, description, iteration, new_events):
@@ -186,6 +277,7 @@ class EvidenceCollector:
                         "host": host,
                         "start": self.guard.scope_start,
                         "end": self.guard.scope_end,
+                        "limit": MAX_ROWS,
                     },
                     self.active_hosts,
                     self.guard.scope_start,
@@ -231,7 +323,7 @@ class EvidenceCollector:
             for field in ("net_src", "net_dst"):
                 if self._exhausted() or self.pivots_left <= 0:
                     break
-                self.pivots_left -= 1
+                audit_start = len(self.audit)
                 self._retrieve(
                     {
                         "tool": "get_events",
@@ -240,23 +332,24 @@ class EvidenceCollector:
                         "end": end,
                         "source": "wazuh",
                         "filters": {field: addresses},
-                        "limit": 100,
+                        "limit": MAX_ROWS,
                     },
                     None,
                     iteration,
                     "pivot",
                     new_events,
                 )
-                entry = self.audit[-1]
-                entry.update(
-                    observed_on=source,
-                    candidate_host=target,
-                    anchor_event_id=anchor["event_id"],
-                    anchor_timestamp=anchor["timestamp"],
-                    supporting_event_ids=list(candidate["evidence_ids"]),
-                    peer_field=field,
-                )
-                if entry.get("returned_count", 0) > 0:
+                entries = self.audit[audit_start:]
+                for entry in entries:
+                    entry.update(
+                        observed_on=source,
+                        candidate_host=target,
+                        anchor_event_id=anchor["event_id"],
+                        anchor_timestamp=anchor["timestamp"],
+                        supporting_event_ids=list(candidate["evidence_ids"]),
+                        peer_field=field,
+                    )
+                if any(entry.get("returned_count", 0) > 0 for entry in entries):
                     # A reciprocal telemetry reference is not proof of compromise.
                     self.active_hosts = self.active_hosts | {target}
                     self.pivoted.add(target)
@@ -308,6 +401,7 @@ class EvidenceCollector:
         gaps = self.registry.sync(missing_evidence)
         new_events = []
         audit_start = len(self.audit)
+        refinement_start = len(self.refinement_reports)
 
         for gap_id, description in gaps.items():
             if self._exhausted():
@@ -344,4 +438,6 @@ class EvidenceCollector:
             "remaining_attempts": self.guard.attempts_left,
             "remaining_rows": self.rows_left,
             "remaining_plans": self.plans_left,
+            "remaining_refinements": self.refinements_left,
+            "refinement_reports": self.refinement_reports[refinement_start:],
         }
