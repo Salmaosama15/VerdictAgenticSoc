@@ -1,6 +1,7 @@
 """NOna: bounded per-incident raw evidence collection (including automatic refinement)."""
 
 import sqlite3
+from copy import deepcopy
 from datetime import datetime, timedelta
 
 from verdict.layer1_perception.cross_host import HostInventory
@@ -14,9 +15,11 @@ from verdict.layer1_perception.infrastructure_rank import (
 from verdict.layer1_perception.planner_contract import PlannerContext
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_planner import propose_plan
+from verdict.layer1_perception.query_tools import unpack_payload
 from verdict.layer1_perception.strict_query_guard import (
     MAX_ROWS,
     StrictQueryGuard,
+    normalize_time,
     validate_scoped_query,
 )
 
@@ -37,6 +40,7 @@ class EvidenceCollector:
         window_end,
         *,
         initial_event_ids=(),
+        initial_events=(),
         client=None,
         query_budget=20,
         attempt_budget=30,
@@ -96,6 +100,8 @@ class EvidenceCollector:
         self.audit = []
         self.provenance = {}
         self.retrieved_evidence = {}
+        self.initial_evidence = self._prepare_initial_events(initial_events)
+        self.seen_event_ids.update(self.initial_evidence)
         self.pivots_left = pivot_budget
         self.max_pivot_hosts = max_pivot_hosts
         self.pivoted = set()
@@ -111,6 +117,41 @@ class EvidenceCollector:
             for address, mapped_hosts in inventory.ip_to_hosts.items():
                 for host in mapped_hosts:
                     self.inventory.register(host, address)
+
+    def _prepare_initial_events(self, events):
+        """Accept already-ingested raw evidence only from a trusted incident caller."""
+        seeds = {}
+        for count, event in enumerate(events, start=1):
+            if count > MAX_ROWS:
+                raise QueryGuardError("Initial evidence exceeds seed limit")
+            if not isinstance(event, dict):
+                raise QueryGuardError("Invalid initial evidence row")
+            event_id = event.get("event_id")
+            host = event.get("host")
+            if not isinstance(event_id, str) or not event_id.strip():
+                raise QueryGuardError("Initial evidence ID required")
+            if not isinstance(host, str) or host.strip().lower() not in self.active_hosts:
+                raise QueryGuardError("Initial evidence outside active hosts")
+            if event.get("source") != "wazuh":
+                raise QueryGuardError("Unsupported initial evidence source")
+            timestamp = normalize_time(event.get("timestamp"))
+            if not self.guard.scope_start <= timestamp <= self.guard.scope_end:
+                raise QueryGuardError("Initial evidence outside investigation window")
+            try:
+                unpack_payload(event.get("payload"))
+            except (TypeError, ValueError) as exc:
+                raise QueryGuardError("Invalid initial evidence payload") from exc
+            clean = {
+                "event_id": event_id,
+                "host": host.strip().lower(),
+                "source": "wazuh",
+                "timestamp": timestamp,
+                "payload": deepcopy(event["payload"]),
+            }
+            if event_id in seeds and seeds[event_id] != clean:
+                raise QueryGuardError("Conflicting initial evidence ID")
+            seeds[event_id] = clean
+        return seeds
 
     def _exhausted(self):
         return (
@@ -298,7 +339,8 @@ class EvidenceCollector:
         """Choose an evidenced timestamp, prioritizing security signals over volume."""
 
         def key(observation):
-            evidence = self.retrieved_evidence[observation["event_id"]]
+            event_id = observation["event_id"]
+            evidence = self.retrieved_evidence.get(event_id, self.initial_evidence.get(event_id))
             signal = classify_evidence(evidence["payload"])["security_signal"]
             return (not signal, observation["timestamp"], observation["event_id"])
 
@@ -362,7 +404,8 @@ class EvidenceCollector:
     def _pivot(self, iteration, new_events):
         if self.inventory is None:
             return [], []
-        candidates = discover_ranked_candidates(self.retrieved_evidence, self.inventory)
+        evidence = {**self.initial_evidence, **self.retrieved_evidence}
+        candidates = discover_ranked_candidates(evidence, self.inventory)
         added = []
         # Snapshot the candidates before querying: no recursive expansion in this call.
         for candidate in candidates:
@@ -427,6 +470,7 @@ class EvidenceCollector:
         candidates, added_hosts = self._pivot(iteration, new_events) if gaps else ([], [])
         return {
             "raw_events": new_events,
+            "initial_evidence_ids": sorted(self.initial_evidence),
             "remaining_missing_evidence": list(gaps.values()),
             "resolved_gaps": [],
             "pivoted_hosts": added_hosts,
