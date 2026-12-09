@@ -123,6 +123,26 @@ class StubFetcher:
         return self.script[idx] if idx < len(self.script) else {}
 
 
+def test_pipeline_fetcher_exception_is_fail_closed() -> None:
+    class BrokenFetcher:
+        def fetch_missing_evidence(self, **_kwargs):
+            raise RuntimeError("collector unavailable")
+
+    output = PerceptionPipeline(
+        max_iterations=3,
+        evidence_fetcher=BrokenFetcher(),
+    ).run(make_incident([], gaps=["Need corroborating evidence"]))
+
+    assert output.evidence_sufficient is False
+    assert output.iterations_used == 1
+    assert output.route_to == "layer_2"
+    assert any(
+        entry["step"] == "evidence_fetch_error"
+        and entry["metadata"]["error_type"] == "RuntimeError"
+        for entry in output.audit_trail
+    )
+
+
 def endless_new_events(i: int, hosts: list[str], missing: list[str]) -> dict[str, Any]:
     """Always returns a fresh event but never resolves any gap (exercises the hard limit)."""
     return {"new_events": [ev(f"loop-{i}", at(60 * i), host=hosts[0])],

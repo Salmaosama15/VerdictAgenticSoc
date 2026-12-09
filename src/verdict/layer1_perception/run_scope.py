@@ -160,7 +160,12 @@ def open_run_scope(db, manifest_path, policy_path, *, authorized_hosts, start, e
         if not {'event_id', 'source', 'host', 'timestamp', 'payload'} <= columns:
             raise ValueError('Incompatible evidence schema')
         sources = {row[0] for row in conn.execute('SELECT DISTINCT source FROM raw_events')}
-        if sources - {'wazuh', 'wazuh_alert'}:
+        if sources - {'wazuh'}:
             raise ValueError('Non-Perception source present in database')
+        db_hosts = {normalize_alias(row[0]) for row in conn.execute(
+            'SELECT DISTINCT host FROM raw_events'
+        ) if normalize_alias(row[0]) is not None}
+        if not db_hosts <= endpoints:
+            raise ValueError('Database host outside manifest endpoints')
     return RunScope(manifest['run_id'], frozenset(hosts), start, end, inventory, store)
 

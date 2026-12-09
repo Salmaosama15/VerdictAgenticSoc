@@ -55,9 +55,10 @@ class PerceptionFetcher:
     gaps. An LLM omission is not such a decision. The default closes nothing.
     """
 
-    def __init__(self, collector, *, assessor=None, local_reviewer=None):
+    def __init__(self, collector, *, assessor=None, reassessor=None, local_reviewer=None):
         self.collector = collector
-        self.assessor = assessor
+        self.assessor = reassessor if reassessor is not None else assessor
+        self.reassessor = reassessor
         self.local_reviewer = local_reviewer
         self.initial_review = {}
         self.events = {
@@ -137,7 +138,8 @@ class PerceptionFetcher:
 
 
 def run_perception(fetcher, *, summary, missing_evidence, ttp_hints=(), context_refs=(),
-                   max_iterations=3):
+                   max_iterations=3, shared_store=None, candidate_controls=None,
+                   generate_candidate_controls=False):
     """Run Carol's actual pipeline; retain NOna audit in its existing output schema."""
     from verdict.perception.pipeline import EnrichedIncidentInput, PerceptionPipeline
     from verdict.perception.schemas import utc_now_iso
@@ -152,10 +154,11 @@ def run_perception(fetcher, *, summary, missing_evidence, ttp_hints=(), context_
         ttp_hints=list(ttp_hints),
         missing_evidence=[gap for gap in missing_evidence if gap not in initial_resolved],
         context_refs=list(context_refs),
-        candidate_controls=[],  # No control mapping in Task #6.
+        candidate_controls=list(candidate_controls or []),
     )
     output = PerceptionPipeline(max_iterations=max_iterations, evidence_fetcher=fetcher,
-                                strict_technique_grounding=True).run(initial)
+                                shared_store=shared_store, strict_technique_grounding=True,
+                                generate_candidate_controls=generate_candidate_controls).run(initial)
     output.audit_trail.append({
         'timestamp': utc_now_iso(), 'step': 'nona_collection_audit',
         'detail': 'Bounded Task #6 collection with canonical evidence IDs',

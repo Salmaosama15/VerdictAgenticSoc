@@ -77,6 +77,7 @@ class PerceptionPipeline:
         min_clarity_confidence: float = 0.7,
         require_all_controls_clear: bool = False,
         strict_technique_grounding: bool = False,
+        generate_candidate_controls: bool = False,
     ) -> None:
         if max_iterations < 0:
             raise ValueError(f"max_iterations must be >= 0, got {max_iterations}")
@@ -88,6 +89,7 @@ class PerceptionPipeline:
         self.min_clarity_confidence = float(min_clarity_confidence)
         self.require_all_controls_clear = require_all_controls_clear
         self.strict_technique_grounding = strict_technique_grounding
+        self.generate_candidate_controls = generate_candidate_controls
         self.recorded_feedback: list[FeedbackRecord] = []
 
     def run(self, incident: EnrichedIncidentInput) -> PerceptionOutput:
@@ -172,12 +174,44 @@ class PerceptionPipeline:
 
             iterations_used += 1
             # Pass copies so a fetcher cannot mutate internal pipeline state.
-            fetched = self.evidence_fetcher.fetch_missing_evidence(
-                incident_id=incident.incident_id,
-                hosts=list(working_hosts),
-                missing_evidence=list(working_gaps),
-                iteration=iterations_used,
-            ) or {}
+            try:
+                fetched = self.evidence_fetcher.fetch_missing_evidence(
+                    incident_id=incident.incident_id,
+                    hosts=list(working_hosts),
+                    missing_evidence=list(working_gaps),
+                    iteration=iterations_used,
+                ) or {}
+            except Exception as exc:  # noqa: BLE001 - evidence retrieval is an external boundary
+                error_type = type(exc).__name__
+                final_sufficiency = evaluate_sufficiency(
+                    missing_evidence=working_gaps,
+                    iterations_used=iterations_used,
+                    max_iterations=self.max_iterations,
+                    stalled_no_new_evidence=True,
+                )
+                audit.append(
+                    AuditEntry(
+                        step="evidence_fetch_error",
+                        detail="Adaptive evidence collection failed; remaining gaps stay unresolved",
+                        metadata={
+                            "iteration": iterations_used,
+                            "error_type": error_type,
+                            "remaining_gaps": list(working_gaps),
+                        },
+                    )
+                )
+                audit.append(
+                    AuditEntry(
+                        step="sufficiency_check",
+                        detail="Evidence collection failed; unresolved gaps declared uncertain",
+                        metadata={
+                            "iterations_used": iterations_used,
+                            "remaining_gaps": list(working_gaps),
+                            "declared_uncertainties": final_sufficiency.declared_uncertainties,
+                        },
+                    )
+                )
+                break
 
             existing_ids = {
                 eid
@@ -284,6 +318,22 @@ class PerceptionPipeline:
                 },
             )
         )
+
+        if self.generate_candidate_controls and not working_controls:
+            from verdict.perception.control_mapper import map_candidate_controls
+
+            working_controls = map_candidate_controls(
+                profile.ttp_matches,
+                working_hosts,
+                evidence_sufficient=final_sufficiency.evidence_sufficient,
+            )
+            audit.append(
+                AuditEntry(
+                    step="candidate_controls_generated",
+                    detail=f"Mapped {len(working_controls)} grounded candidate control(s)",
+                    metadata={"candidate_control_count": len(working_controls)},
+                )
+            )
 
         controls_clear, route_to = decide_route(
             candidate_controls=working_controls,

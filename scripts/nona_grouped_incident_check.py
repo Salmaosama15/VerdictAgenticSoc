@@ -13,10 +13,9 @@ from nona_perception_check import configure_paths
 
 
 def group_incident(db, host, start, end):
-    from verdict.layer1_perception.preprocessor import group_events
-
     from verdict.layer1_perception.evidence_store import TargetedEvidenceStore
     from verdict.layer1_perception.perception_adapter import normalize_rows
+    from verdict.layer1_perception.preprocessor import group_events
     from verdict.layer1_perception.strict_query_guard import normalize_time
 
     path = Path(db).resolve(strict=True)
