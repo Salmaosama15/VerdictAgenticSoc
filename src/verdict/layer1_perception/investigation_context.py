@@ -52,7 +52,7 @@ def summarize_context(initial, retrieved, audit, active_hosts):
     # No event IDs, command lines, identities, address values or raw filter values.
     history = [entry for entry in audit if entry["method"] in ("fallback", "llm", "pivot")]
     keys = (
-        "gap_id", "method", "status", "host", "tool", "start", "end",
+        "gap_id", "method", "status", "host", "tool", "start", "end", "rejection_reason",
         "query_name", "filter_fields",
         "matched_count", "total_matched_count", "known_matched_count", "returned_count",
     )

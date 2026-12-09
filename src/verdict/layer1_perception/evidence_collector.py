@@ -4,7 +4,11 @@ import sqlite3
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-from verdict.layer1_perception.cross_host import HostInventory, peer_references
+from verdict.layer1_perception.cross_host import (
+    HostInventory,
+    authentication_context,
+    peer_references,
+)
 from verdict.layer1_perception.deterministic_planner import select_queries
 from verdict.layer1_perception.evidence_queries import build_library_query
 from verdict.layer1_perception.gap_registry import GapRegistry
@@ -63,6 +67,7 @@ class EvidenceCollector:
         max_pivot_hosts=3,
         refinement_budget=8,
         max_refinement_depth=4,
+        infrastructure_probe_hosts=(),
     ):
         if not isinstance(incident_id, str) or not incident_id.strip():
             raise ValueError("Incident identifier required")
@@ -127,6 +132,13 @@ class EvidenceCollector:
         self.max_pivot_hosts = max_pivot_hosts
         self.pivoted = set()
         self.attempted_pairs = set()
+        self.attempted_pair_evidence = {}
+        self.attempted_pivot_windows = {}
+        # Trusted operator configuration only. One low-priority probe per incident.
+        self.infrastructure_probe_hosts = frozenset(infrastructure_probe_hosts)
+        if not self.infrastructure_probe_hosts <= store.authorized_hosts:
+            raise QueryGuardError("Infrastructure probe exceeds authorized scope")
+        self.infrastructure_probes_left = 1
         self.inventory = None
         if inventory is not None:
             if not isinstance(inventory, HostInventory):
@@ -236,8 +248,10 @@ class EvidenceCollector:
         request["limit"] = min(request.get("limit", 200), self.rows_left)
         try:
             approved = self.guard.check(request)
-        except QueryGuardError:
-            index = self._record(gap_id, iteration, method, "query_rejected", **details)
+        except QueryGuardError as exc:
+            # StrictQueryGuard emits fixed validation messages, not query payloads.
+            index = self._record(gap_id, iteration, method, "query_rejected",
+                                 rejection_reason=str(exc), **details)
             return False, None, index
         try:
             # IDs alone are not sufficient: their payload may still be needed for context.
@@ -393,7 +407,7 @@ class EvidenceCollector:
             if self.inventory.resolve(address) == host
         )[:20]
 
-    def _pivot_windows(self, candidate):
+    def _pivot_windows(self, candidate, key_id):
         """Prefer security-relevant anchors and consider distinct bounded windows."""
         def key(observation):
             event_id = observation["event_id"]
@@ -406,10 +420,25 @@ class EvidenceCollector:
             )
 
         windows = []
+        previous_ids = self.attempted_pair_evidence.get(key_id, set())
+        previous_windows = self.attempted_pivot_windows.get(key_id, [])
+        tick = timedelta(microseconds=1)
         for anchor in sorted(candidate["observations"], key=key):
+            if anchor["event_id"] in previous_ids:
+                continue
             center = datetime.fromisoformat(anchor["timestamp"])
             start = max(datetime.fromisoformat(self.guard.scope_start), center - timedelta(seconds=60))
             end = min(datetime.fromisoformat(self.guard.scope_end), center + timedelta(seconds=60))
+            # New evidence can justify a fresh time region, not a repeat of an old query.
+            if any(a <= center <= b for a, b in previous_windows):
+                continue
+            for a, b in previous_windows:
+                if b < center:
+                    start = max(start, b + tick)
+                elif a > center:
+                    end = min(end, a - tick)
+            if end <= start:
+                continue
             if any(start <= prior_end and end >= prior_start for _, prior_start, prior_end in windows):
                 continue
             windows.append((anchor, start, end))
@@ -417,7 +446,7 @@ class EvidenceCollector:
                 break
         return windows
 
-    def _try_pivot(self, candidate, iteration, new_events):
+    def _try_pivot(self, candidate, iteration, new_events, *, auth_probe=False):
         source = candidate["observed_on"]
         target = candidate["candidate_host"]
         addresses = self._peer_addresses(source)
@@ -425,8 +454,16 @@ class EvidenceCollector:
             alias for alias in self.inventory.alias_to_hosts
             if self.inventory.resolve_alias(alias) == source
         )[:20]
+        mode = "authentication_probe" if auth_probe else "normal"
+        key_id = (source, target, mode)
         requests = []
-        if addresses:
+        if auth_probe and addresses:
+            requests.append(("net_src", {
+                "net_src": addresses,
+                "provider": "Microsoft-Windows-Security-Auditing",
+                "windows_event_id": ["4624", "4625", "4768", "4769"],
+            }))
+        elif addresses:
             requests.extend((field, {field: addresses}) for field in ("net_src", "net_dst"))
         if aliases:
             requests.append(("auth_workstation", {
@@ -437,11 +474,19 @@ class EvidenceCollector:
             }))
         if not requests:
             return "no_unique_peer_address"
+        windows = self._pivot_windows(candidate, key_id)
+        self.attempted_pair_evidence.setdefault(key_id, set()).update(candidate["evidence_ids"])
+        if not windows:
+            return "no_new_anchor_window"
+        if auth_probe:
+            self.infrastructure_probes_left -= 1
+            windows = windows[:1]
         self.attempted_pairs.add((source, target))
         # Same guard and budgets; temporary permission only for trusted candidate.
         self.guard.authorized_hosts.add(target)
         try:
-            for anchor, start, end in self._pivot_windows(candidate):
+            for anchor, start, end in windows:
+                self.attempted_pivot_windows.setdefault(key_id, []).append((start, end))
                 for field, filters in requests:
                     if self._exhausted() or self.pivots_left <= 0:
                         return "no_related_telemetry_returned"
@@ -462,7 +507,7 @@ class EvidenceCollector:
                             anchor_event_id=anchor["event_id"],
                             anchor_timestamp=anchor["timestamp"],
                             supporting_event_ids=list(candidate["evidence_ids"]),
-                            peer_field=field,
+                            peer_field=field, pivot_mode=mode,
                         )
                     returned_ids = {
                         event_id for entry in entries
@@ -472,7 +517,9 @@ class EvidenceCollector:
                         event_id for event_id in returned_ids
                         if any(peer == source for _, _, peer in peer_references(
                             self.retrieved_evidence[event_id]["payload"], self.inventory
-                        ))
+                        )) and (not auth_probe or authentication_context(
+                            self.retrieved_evidence[event_id]["payload"]
+                        ) in {"remote_logon", "kerberos"})
                     }
                     withheld = returned_ids - supported
                     self.withheld_event_ids.update(withheld)
@@ -491,24 +538,31 @@ class EvidenceCollector:
                 self.guard.authorized_hosts.discard(target)
         return "no_related_telemetry_returned"
 
-    def _pivot(self, iteration, new_events):
+    def _pivot(self, iteration, new_events, gaps):
         if self.inventory is None:
             return [], []
         evidence = {key: row for key, row in {**self.initial_evidence, **self.retrieved_evidence}.items()
                     if key not in self.withheld_event_ids and row["host"] in self.active_hosts}
         candidates = discover_ranked_candidates(evidence, self.inventory)
         added = []
+        auth_gap = any("authentication_events" in select_queries(gap) for gap in gaps)
         # Snapshot the candidates before querying: no recursive expansion in this call.
         for candidate in candidates:
             source = candidate["observed_on"]
             target = candidate["candidate_host"]
+            auth_probe = candidate["priority_tier"] == 4
+            mode = "authentication_probe" if auth_probe else "normal"
+            key_id = (source, target, mode)
             if target in self.active_hosts:
                 status = "already_active"
             elif source not in self.active_hosts or target not in self.store.authorized_hosts:
                 status = "outside_scope"
-            elif candidate["priority_tier"] == 4:
+            elif auth_probe and (
+                not auth_gap or target not in self.infrastructure_probe_hosts
+                or self.infrastructure_probes_left <= 0
+            ):
                 status = "infrastructure_deferred"
-            elif (source, target) in self.attempted_pairs:
+            elif set(candidate["evidence_ids"]) <= self.attempted_pair_evidence.get(key_id, set()):
                 status = "already_attempted"
             elif (
                 self._exhausted()
@@ -517,10 +571,14 @@ class EvidenceCollector:
             ):
                 status = "budget_exhausted"
             else:
-                status = self._try_pivot(candidate, iteration, new_events)
+                status = self._try_pivot(candidate, iteration, new_events, auth_probe=auth_probe)
                 if status == "related_telemetry_found":
                     added.append(target)
             candidate["pivot_status"] = status
+            candidate["relationship_assessment"] = (
+                "related_telemetry" if status == "related_telemetry_found" else "unverified"
+            )
+            candidate["malicious_lateral_movement_confirmed"] = False
         return candidates, added
 
     def _investigate_gap(self, gap_id, description, iteration, new_events):
@@ -593,7 +651,7 @@ class EvidenceCollector:
                 break
             self._investigate_gap(gap_id, description, iteration, new_events)
 
-        candidates, added_hosts = self._pivot(iteration, new_events) if gaps else ([], [])
+        candidates, added_hosts = self._pivot(iteration, new_events, gaps.values()) if gaps else ([], [])
         return {
             "raw_events": new_events,
             "initial_evidence_ids": sorted(self.initial_evidence),
