@@ -52,10 +52,14 @@ def extract_event_id(event: Any) -> str | None:
     return None
 
 
+class _InvalidConfidenceType(TypeError, ValueError):
+    """Compatibility exception for invalid confidence types."""
+
+
 def _validate_confidence(value: float, field_name: str = "confidence") -> float:
     """Ensure confidence is a finite float within [0.0, 1.0]."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a number, got {value!r}")
+        raise _InvalidConfidenceType(f"{field_name} must be a number, got {value!r}")
     numeric = float(value)
     if math.isnan(numeric) or math.isinf(numeric) or not 0.0 <= numeric <= 1.0:
         raise ValueError(f"{field_name} must be a finite number between 0.0 and 1.0, got {value!r}")

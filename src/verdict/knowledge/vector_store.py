@@ -17,6 +17,7 @@ class VectorStore:
         self.mitre = self.db.get_or_create_collection("mitre_attack", metadata=meta)
         self.lab = self.db.get_or_create_collection("lab_context", metadata=meta)
         self.shared = self.db.get_or_create_collection("shared_store", metadata=meta)
+        self._feedback_log = []
 
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
@@ -44,14 +45,70 @@ class VectorStore:
         analyst_note: str = "",
     ) -> None:
         """analyst_verdict: 'true_positive' | 'false_positive' | 'partial'. Called by the feedback handler."""
-        doc = (
-            f"Past incident {incident_id}: {summary}\n"
-            f"TTPs: {', '.join(ttps)}\n"
-            f"Analyst verdict: {analyst_verdict}\nNote: {analyst_note}"
+        from verdict.perception.schemas import FeedbackRecord
+
+        self.record_feedback(
+            FeedbackRecord(
+                incident_id=incident_id,
+                feedback_type="analyst_review",
+                verdict=analyst_verdict,
+                notes=f"{summary}; {analyst_note}" if analyst_note else summary,
+                confirmed_techniques=ttps,
+            )
+        )
+
+    def record_feedback(self, record) -> None:
+        """Persist one feedback record and update local state only after persistence succeeds."""
+        incident_id = record.incident_id.strip()
+        verdict = record.verdict.strip().lower()
+        if not incident_id:
+            raise ValueError("Feedback incident_id cannot be empty")
+        if record.feedback_type not in ("analyst_review", "verification"):
+            raise ValueError("Invalid feedback type")
+
+        techniques = sorted(
+            {str(value).strip().upper() for value in record.confirmed_techniques
+             if isinstance(value, str) and str(value).strip()}
         )
         self.upsert(
             self.shared,
             [f"FB:{incident_id}"],
-            [doc],
-            [{"verdict": analyst_verdict, "ts": int(time.time())}],
+            [(
+                f"Past incident {incident_id}: {record.notes}\n"
+                f"TTPs: {', '.join(techniques)}\n"
+                f"Feedback type: {record.feedback_type}\n"
+                f"Verdict: {verdict}\n"
+                f"Reviewer: {record.reviewer}"
+            )],
+            [{
+                "incident_id": incident_id,
+                "verdict": verdict,
+                "feedback_type": record.feedback_type,
+                "techniques": ",".join(techniques),
+                "ts": int(time.time()),
+            }],
         )
+        self._feedback_log.append(record)
+
+    def get_confirmed_techniques(self, incident_id: str | None = None) -> list[str]:
+        """Return true-positive confirmed techniques, optionally restricted to one incident."""
+        stored = self.shared.get(include=["metadatas"])
+        metadatas = stored.get("metadatas") or []
+        techniques = []
+        seen = set()
+        for metadata in metadatas:
+            if not isinstance(metadata, dict):
+                continue
+            if metadata.get("verdict", "").strip().lower() != "true_positive":
+                continue
+            if metadata.get("feedback_type") != "analyst_review":
+                continue
+            stored_incident = str(metadata.get("incident_id", "")).strip()
+            if incident_id is not None and stored_incident != incident_id:
+                continue
+            for technique in str(metadata.get("techniques", "")).split(","):
+                normalized = technique.strip().upper()
+                if normalized and normalized not in seen:
+                    seen.add(normalized)
+                    techniques.append(normalized)
+        return sorted(techniques)

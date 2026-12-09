@@ -1,0 +1,65 @@
+"""Unified offline/authorized Stage A -> B -> NOna -> C Layer 1 runner."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from verdict.perception.orchestrator import Layer1Orchestrator
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("db", type=Path)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--inventory-policy", required=True, type=Path)
+    parser.add_argument("--hosts", nargs="+", required=True)
+    parser.add_argument("--start", required=True)
+    parser.add_argument("--end", required=True)
+    parser.add_argument("--group-id")
+    parser.add_argument("--incident-id")
+    parser.add_argument("--missing-evidence", action="append", default=[], dest="missing_evidence")
+    parser.add_argument("--ttp-hint", action="append", default=[], dest="ttp_hints")
+    parser.add_argument("--chroma")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--allow-external", action="store_true")
+    parser.add_argument("--max-iterations", type=int, default=3)
+    args = parser.parse_args()
+
+    llm = None
+    if args.allow_external:
+        from verdict.common.llm_client import LLMClient
+
+        llm = LLMClient(layer="L1")
+
+    orchestrator = Layer1Orchestrator(
+        db=args.db,
+        manifest=args.manifest,
+        inventory_policy=args.inventory_policy,
+        authorized_hosts=args.hosts,
+        start=args.start,
+        end=args.end,
+        incident_id=args.incident_id,
+        group_id=args.group_id,
+        missing_evidence=args.missing_evidence,
+        ttp_hints=args.ttp_hints,
+        allow_external=args.allow_external,
+        chroma_path=args.chroma,
+        llm=llm,
+        max_iterations=args.max_iterations,
+    )
+    result = orchestrator.run()
+    rendered = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

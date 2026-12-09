@@ -26,23 +26,50 @@ PRESETS = {
 LOCAL_PROVIDERS = ("ollama", "vllm")
 
 
+class LLMConfigError(RuntimeError):
+    """Raised when an LLM provider cannot be configured safely."""
+
+
 class LLMClient:
     """Provider-agnostic client. Switch models with env vars only."""
 
-    def __init__(self):
+    def __init__(self, layer: str | None = None):
+        self.layer = layer
+        self.usage = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
         self.provider = os.getenv("LLM_PROVIDER", "openrouter")
         if self.provider not in PRESETS:
-            raise RuntimeError(
+            raise LLMConfigError(
                 f"Unknown LLM_PROVIDER '{self.provider}'. Use one of {list(PRESETS)}"
             )
         preset = PRESETS[self.provider]
         self.model = os.getenv("LLM_MODEL", preset["model"])
         base_url = os.getenv("LLM_BASE_URL", preset["base_url"])
-        key = os.getenv(preset["key_env"]) if preset["key_env"] else "not-needed"
+        key_env = preset["key_env"]
+        key = os.getenv(key_env) if key_env else "not-needed"
         if not key:
-            raise RuntimeError(f"Missing {preset['key_env']} in .env")
+            raise LLMConfigError(f"Missing {key_env} in .env")
         self.client = OpenAI(api_key=key, base_url=base_url, timeout=60)
         self.external = self.provider not in LOCAL_PROVIDERS
+
+    @staticmethod
+    def _usage_value(usage, name: str) -> int:
+        if usage is None:
+            return 0
+        if isinstance(usage, dict):
+            value = usage.get(name, 0)
+        else:
+            value = getattr(usage, name, 0)
+        return value if type(value) is int and value >= 0 else 0
+
+    def _record_usage(self, response) -> None:
+        usage = getattr(response, "usage", None)
+        self.usage["calls"] += 1
+        self.usage["prompt_tokens"] += self._usage_value(usage, "prompt_tokens")
+        self.usage["completion_tokens"] += self._usage_value(usage, "completion_tokens")
 
     def chat_json(self, system: str, user: str, retries: int = 2) -> dict:
         if self.external:  # scrub only when data leaves the machine
@@ -62,6 +89,7 @@ class LLMClient:
                     "type": "json_object"
                 }  # prompt must contain the word JSON
             resp = self.client.chat.completions.create(**kwargs)
+            self._record_usage(resp)
             try:
                 return self._parse(resp.choices[0].message.content)
             except ValueError as e:

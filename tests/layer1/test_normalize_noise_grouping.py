@@ -321,7 +321,7 @@ def _load_jsonl(path: Path):
 @pytest.mark.skipif(not SMOKE01.exists(), reason="smoke-01 fixture not present (merge farah/evidence-fixtures first)")
 def test_smoke01_normalizes_without_crashing():
     raw_events = _load_jsonl(SMOKE01)
-    normalized, groups = run_pipeline(raw_events)
+    normalized, _groups = run_pipeline(raw_events)
     assert len(normalized) == len(raw_events)
     assert all(e.event_kind for e in normalized)  # never empty/None
 
@@ -343,7 +343,7 @@ def extract_attack_pids(report: dict) -> set:
     PID — they are correctly excluded by only reading "steps".
     """
     pids = set()
-    for _paw, info in report.get("steps", {}).items():
+    for info in report.get("steps", {}).values():
         for step in info.get("steps", []):
             pid = step.get("pid")
             if pid is not None:

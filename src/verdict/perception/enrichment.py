@@ -22,9 +22,34 @@ class ExplainedIncident(BaseModel):
     likely_benign: bool = False
     confidence: float = Field(0.0, ge=0, le=1)
     ttp_hints: list[TTPHint] = []  # hints only; the profiler re-verifies them
-    missing_evidence: list[str] = []  # input for adaptive evidence collection
+    missing_evidence: list[str]  # input for adaptive evidence collection
     context_refs: list[str] = []  # e.g. MITRE:T1059.001, LAB:lab.md:3, FB:INC-7
     validation_notes: list[str] = []  # what we dropped as ungrounded
+
+
+class _MissingEvidenceType(TypeError, ValueError):
+    """Compatibility exception for malformed missing-evidence types."""
+
+
+def validate_missing_evidence_response(out: Any) -> list[str]:
+    """Require an explicit, well-formed missing-evidence list from Stage B."""
+    if not isinstance(out, dict):
+        raise _MissingEvidenceType("Stage B response must be a JSON object")
+    if "missing_evidence" not in out:
+        raise ValueError("Stage B response is missing required missing_evidence")
+    gaps = out["missing_evidence"]
+    if not isinstance(gaps, list):
+        raise _MissingEvidenceType("Stage B missing_evidence must be a list")
+    validated = []
+    for gap in gaps:
+        if not isinstance(gap, str) or not gap.strip():
+            raise ValueError("Stage B missing_evidence entries must be non-empty strings")
+        gap = gap.strip()
+        if len(gap) > 1024:
+            raise ValueError("Stage B missing_evidence entry exceeds 1024 characters")
+        if gap not in validated:
+            validated.append(gap)
+    return validated
 
 
 SYSTEM = """You are a SOC analyst assistant. Explain one grouped security incident using ONLY the events and context provided.
@@ -120,6 +145,7 @@ class Enricher:
             SYSTEM,
             f"INCIDENT {incident.incident_id}\n\nEVENTS:\n{events_txt}\n\nCONTEXT:\n{ctx_txt}",
         )
+        validated_gaps = validate_missing_evidence_response(out)
 
         notes, hints = [], []
         for h in out.get("ttp_hints") or []:
@@ -148,7 +174,7 @@ class Enricher:
             likely_benign=bool(out.get("likely_benign", False)),
             confidence=confidence,
             ttp_hints=hints,
-            missing_evidence=[str(x) for x in (out.get("missing_evidence") or [])],
+            missing_evidence=validated_gaps,
             context_refs=list(ctx),
             validation_notes=notes,
         )
