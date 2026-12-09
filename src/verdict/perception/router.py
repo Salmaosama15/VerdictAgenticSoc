@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 from verdict.perception.schemas import (
@@ -14,14 +15,18 @@ from verdict.perception.schemas import (
 CONFIRMING_VERDICTS: frozenset[str] = frozenset({"true_positive"})
 
 
+class _InvalidThresholdType(TypeError, ValueError):
+    """Compatibility exception for invalid threshold types."""
+
+
 def validate_clarity_threshold(min_clarity_confidence: float) -> float:
     """Validate that min_clarity_confidence is a finite float in [0.0, 1.0]."""
     if isinstance(min_clarity_confidence, bool) or not isinstance(min_clarity_confidence, (int, float)):
-        raise ValueError(
+        raise _InvalidThresholdType(
             f"min_clarity_confidence must be a number, got {min_clarity_confidence!r}"
         )
     val = float(min_clarity_confidence)
-    if val != val or val in (float("inf"), float("-inf")) or not 0.0 <= val <= 1.0:
+    if math.isnan(val) or math.isinf(val) or not 0.0 <= val <= 1.0:
         raise ValueError(
             f"min_clarity_confidence must be between 0.0 and 1.0, got {min_clarity_confidence!r}"
         )

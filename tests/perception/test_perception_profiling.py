@@ -396,7 +396,8 @@ def test_load_prior_without_any_source_is_empty() -> None:
 
 def test_load_prior_reader_is_normalized_deduped_and_receives_incident_id() -> None:
     class R:
-        calls: list[Any] = []
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
 
         def get_confirmed_techniques(self, incident_id: str | None = None) -> list[Any]:
             self.calls.append(incident_id)

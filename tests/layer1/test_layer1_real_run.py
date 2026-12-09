@@ -41,8 +41,8 @@ GHOSTS_RULE = [{
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+         "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 
@@ -126,7 +126,7 @@ def _read_key():
             run = st.get("run")
             if run:
                 try:
-                    dt = datetime.fromisoformat(str(run).replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(str(run))
                     t = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
                 except ValueError:
                     pass
@@ -143,7 +143,7 @@ def _read_key():
 @pytest.mark.skipif(not (SMOKE01.exists() and CALDERA_REPORT.exists()), reason="real APT29 fixtures not present")
 def test_no_caldera_attack_process_is_flagged_noise():
     raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
-    normalized, groups = run_pipeline(raw)
+    normalized, _groups = run_pipeline(raw)
     steps, agent_pids = _read_key()
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 
