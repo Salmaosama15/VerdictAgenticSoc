@@ -82,13 +82,21 @@ class HostInventory:
     unique host identities.
     """
 
-    def __init__(self, authorized_hosts):
+    def __init__(self, authorized_hosts, *, non_unique_addresses=()):
 
         self.authorized_hosts = {
             h.strip().lower()
             for h in authorized_hosts
         }
 
+        # Trusted per-recording policy; shared addresses never identify a peer.
+        excluded = set()
+        for value in non_unique_addresses:
+            address = normalize_ip(value)
+            if address is None:
+                raise ValueError("Invalid non-unique address")
+            excluded.add(address)
+        self.non_unique_addresses = frozenset(excluded)
         self.ip_to_hosts = defaultdict(set)
         self.alias_to_hosts = defaultdict(set)
 
@@ -101,7 +109,7 @@ class HostInventory:
 
         address = normalize_ip(address)
 
-        if address is None:
+        if address is None or address in self.non_unique_addresses:
             return False
 
         self.ip_to_hosts[address].add(host)
@@ -112,7 +120,7 @@ class HostInventory:
 
         address = normalize_ip(address)
 
-        if address is None:
+        if address is None or address in self.non_unique_addresses:
             return None
 
         hosts = self.ip_to_hosts.get(address, set())

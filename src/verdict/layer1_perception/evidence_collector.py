@@ -146,7 +146,10 @@ class EvidenceCollector:
             if not inventory.authorized_hosts <= store.authorized_hosts:
                 raise QueryGuardError("Inventory exceeds authorized scope")
             # Snapshot trusted monitoring metadata; do not learn identities from a model.
-            self.inventory = HostInventory(inventory.authorized_hosts)
+            self.inventory = HostInventory(
+                inventory.authorized_hosts,
+                non_unique_addresses=inventory.non_unique_addresses,
+            )
             for address, mapped_hosts in inventory.ip_to_hosts.items():
                 for host in mapped_hosts:
                     self.inventory.register(host, address)
