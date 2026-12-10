@@ -1,10 +1,10 @@
 # noise_rules.yaml
 # Each rule: id, description, source_types it applies to, a match function
-# name (implemented in preprocessor.py's NOISE_MATCHERS), and the reason
-# text recorded on is_noise events. Rules only ever SET is_noise=True;
-# the safety override (in code, run first) can prevent a rule from firing.
-#
-# Safety override has two levels:
+# name (implemented in preprocessor.py's NOISE_MATCHERS). The text
+# "<id>: <description>" is stored as noise_reason on flagged events, so keep
+# both generic and behavioural: they travel to later layers.
+# Rules only ever SET is_noise=True; the safety override (in code, run first)
+# can prevent a rule from firing:
 #   HARD (encoded PowerShell, external IP, LSASS): no rule can flag these.
 #   SOFT (only "within 60s of a high-level MITRE alert"): a rule may flag these
 #        only if it sets override_soft_protection: true.
@@ -14,6 +14,7 @@ rules:
     description: "Suricata periodic stats/health telemetry, not traffic"
     source_types: [suricata]
     match: suricata_event_type_is
+    override_soft_protection: true     # health counters carry no traffic, so being near an alert is irrelevant
     params:
       event_type: stats
 
@@ -24,14 +25,44 @@ rules:
     params:
       ports: [445, 135, 3389, 5985]
 
-  # GHOSTS NPC simulator. The 2026-11-28 APT29 run had GHOSTS ON (the run
-  # manifest wrongly says OFF), producing ~4,454 events whose process is, or
-  # descends from, selenium-manager.exe / deskapp (sanitized name for GHOSTS).
-  # Matches by process lineage (parent -> child pids on the same host).
-  - id: ghosts-process-lineage
-    description: "Process started by, or descended from, the GHOSTS NPC simulator"
+  # NOT ENABLED ON PURPOSE: scheduled compliance (sca) / inventory (syscollector) snapshots.
+  # They are classified (source wazuh_inventory) but NOT flagged as noise, because the snapshots
+  # list running processes and open connections, so they can show attacker presence (a clean-run
+  # inventory scan listed an attack agent process and its C2 connection). Flagging them would
+  # hide that evidence. Enable only if a reviewer decides the risk is acceptable:
+  #  - id: scheduled-inventory-scan
+  #    description: "Scheduled compliance or inventory snapshot, not activity"
+  #    source_types: [wazuh_inventory]
+  #    match: all_events_of_source
+  #    override_soft_protection: true
+
+  # Behaviour baseline: a process start whose program + command line was already seen
+  # in an attack-free run is treated as normal. Needs no tool names and works on any
+  # environment that has a clean run. High-severity alerts (level >= 10) are never flagged.
+  # Build the file with: python scripts\build_baseline.py <baseline events.jsonl>
+  # If the file does not exist yet, this rule simply does nothing.
+  - id: matches-benign-baseline
+    description: "Process start identical to behaviour seen in an attack-free baseline run"
     source_types: [wazuh_sysmon, wazuh_security]
-    match: ghosts_lineage
+    match: matches_baseline_fingerprint
+    override_soft_protection: true
+    params:
+      baseline_file: benign_baseline_fingerprints.json
+      min_count: 1
+      never_flag_level: 10
+
+  # Lab allowlist (development-time knowledge, never written to any output). Covers whatever the
+  # baseline above does not; rules run in order and the first match wins, so the reasons
+  # breakdown shows how much each rule contributes.
+  # Benign automation tooling generates routine user/admin activity in the lab.
+  # A process is treated as benign if its image or its parent's image matches one
+  # of these names, or if it descends from such a process (followed by process
+  # instance = pid + start time, so reused pids cannot leak the flag).
+  # Command lines are deliberately NOT matched: an attacker controls that text.
+  - id: benign-automation-lineage
+    description: "Process started by, or descended from, an allowlisted benign automation tool"
+    source_types: [wazuh_sysmon, wazuh_security]
+    match: allowlisted_lineage
     override_soft_protection: true
     params:
       markers: ["ghosts.exe", "selenium-manager.exe", "deskapp"]

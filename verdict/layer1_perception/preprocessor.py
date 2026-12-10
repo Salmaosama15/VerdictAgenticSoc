@@ -24,6 +24,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,9 +54,14 @@ MITRE_PROTECTION_MIN_LEVEL = 12
 ENTITY_LINK_GAP_SECONDS = 60     # shared user + external IP link must be this close in time
 ORPHAN_ATTACH_SECONDS = 10       # events with no process id attach to the nearest process event within this
 ORPHAN_RUN_GAP_SECONDS = 30      # leftover process-less events on a host group together if this close
+# Time-window limits applied INSIDE each entity group (entity mode only). Without them, one
+# long-running parent (e.g. an attack agent running steps for an hour) becomes one huge group.
+GROUP_SPLIT_GAP_SECONDS = 120    # a pause longer than this inside a group starts a new group
+GROUP_MAX_SPAN_SECONDS = 600     # a group never spans more than 10 minutes
+GROUP_MAX_EVENTS = 500           # a group never holds more than 500 events
 GENERIC_USERS = {"system", "network service", "local service", "anonymous logon"}
 # Parents that spawn unrelated things (siblings). Linking a child to one of these would
-# merge unrelated process trees (e.g. GHOSTS + the attack) into one group, so we do not.
+# merge unrelated process trees (e.g. benign automation + the attack) into one group, so we do not.
 GENERIC_PARENTS = {
     "explorer.exe", "services.exe", "svchost.exe", "wininit.exe", "winlogon.exe",
     "userinit.exe", "smss.exe", "csrss.exe", "lsass.exe", "system", "taskhostw.exe",
@@ -65,6 +71,7 @@ GENERIC_PARENTS = {
 THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_FIELD_MAP = THIS_DIR / "field_map.yaml"
 DEFAULT_NOISE_RULES = THIS_DIR / "noise_rules.yaml"
+DEFAULT_BASELINE = THIS_DIR / "benign_baseline_fingerprints.json"
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +83,7 @@ class NormalizedEvent:
     event_id: str
     ts: Optional[str]              # ISO 8601 UTC, or None if unparseable
     host: Optional[str]
-    source_type: str               # wazuh_sysmon | wazuh_security | wazuh_powershell | suricata | unknown
+    source_type: str               # wazuh_sysmon | wazuh_security | wazuh_powershell | wazuh_inventory | suricata | unknown
     event_kind: str                # process_create | network_connection | process_access | image_load | file_create | registry_event | dns_query | logon | script_block | flow | dns | alert | stats | unknown (see *_EVENT_KINDS)
     process_name: Optional[str] = None
     process_id: Optional[int] = None
@@ -97,6 +104,15 @@ class NormalizedEvent:
     noise_reason: Optional[str] = None
     raw_ref: Optional[str] = None  # pointer back to the raw event (its own event_id/id)
     target_process_name: Optional[str] = None  # Sysmon 8/10: the process being accessed / injected into
+    # --- context fields (added later, all optional) ---
+    provider: Optional[str] = None            # Windows event provider, e.g. Microsoft-Windows-Sysmon
+    event_code: Optional[str] = None          # Windows event id as text, e.g. "4688"
+    signature: Optional[str] = None           # Suricata alert signature text
+    signature_id: Optional[str] = None        # Suricata alert signature id
+    signature_category: Optional[str] = None  # Suricata alert category
+    dns_query: Optional[str] = None           # DNS name asked (Suricata dns)
+    tls_sni: Optional[str] = None             # TLS server name (Suricata tls)
+    http_host: Optional[str] = None           # HTTP host header (Suricata http)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -189,6 +205,41 @@ def _event_hash(raw: Dict[str, Any]) -> str:
     return hashlib.sha256(blob).hexdigest()[:16]
 
 
+_VALID_ESCAPE_OR_BACKSLASH = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _repair_json_escapes(line: str) -> str:
+    """Double any backslash that is not part of a valid JSON escape (e.g. C:\\users\\x -> C:\\\\users)."""
+    return _VALID_ESCAPE_OR_BACKSLASH.sub(lambda m: m.group(0) if m.group(1) else "\\\\", line)
+
+
+def load_jsonl(path: Path) -> List[Dict[str, Any]]:
+    """
+    Read a .jsonl file. Normal lines are parsed as-is. A line with an invalid backslash
+    escape (some sanitised exports have them) is repaired once and re-parsed; a line that
+    still cannot be parsed is skipped. Counts of repaired/skipped lines are logged.
+    """
+    events: List[Dict[str, Any]] = []
+    repaired = skipped = 0
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                try:
+                    events.append(json.loads(_repair_json_escapes(line)))
+                    repaired += 1
+                except json.JSONDecodeError:
+                    skipped += 1
+    if repaired or skipped:
+        logger.warning("load_jsonl(%s): %d line(s) repaired (invalid escapes), %d skipped (unparseable)",
+                       path, repaired, skipped)
+    return events
+
+
 def load_field_map(path: Path = DEFAULT_FIELD_MAP) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
@@ -214,6 +265,8 @@ def classify_source(raw: Dict[str, Any]) -> str:
 
     if event_type is not None or "suricata" in location or "suricata" in str(decoder).lower():
         return "suricata"
+    if str(decoder).lower() in ("sca", "syscollector") or location in ("sca", "syscollector"):
+        return "wazuh_inventory"      # scheduled compliance / inventory snapshots (not activity)
     if "sysmon" in provider.lower():
         return "wazuh_sysmon"
     if event_id in ("4688", "4689") or "security" in provider.lower():
@@ -236,6 +289,9 @@ SECURITY_EVENT_KINDS = {
     "4698": "scheduled_task", "4702": "scheduled_task",
     "5379": "credential_read",       # Credential Manager credentials were read
     "4799": "group_enumeration",     # a security-enabled local group membership was enumerated
+    "4798": "user_enumeration",      # a user's local group membership was enumerated
+    "4648": "explicit_credential_logon",   # logon with explicit credentials (lateral movement signal)
+    "4768": "kerberos_tgt", "4769": "kerberos_service_ticket", "4776": "ntlm_auth",
 }
 
 
@@ -248,6 +304,9 @@ def classify_event_kind(raw: Dict[str, Any], source_type: str) -> str:
         return event_type or "unknown"
     if source_type == "wazuh_powershell":
         return "script_block"
+    if source_type == "wazuh_inventory":
+        d = str(_get_path(raw, "decoder.name") or raw.get("location") or "").lower()
+        return "compliance_scan" if d == "sca" else "inventory_scan"
     if source_type == "wazuh_sysmon" and event_id in SYSMON_EVENT_KINDS:
         return SYSMON_EVENT_KINDS[event_id]
     if source_type == "wazuh_security" and event_id in SECURITY_EVENT_KINDS:
@@ -268,6 +327,27 @@ def _clean_win_text(s: Optional[str]) -> Optional[str]:
     if not s or not isinstance(s, str):
         return s
     return s.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _fill_context_fields(raw: Dict[str, Any], ev: NormalizedEvent) -> None:
+    """Read provider / event code (Windows) and signature / DNS / TLS / HTTP names (Suricata)
+    straight from the raw event. Only fills fields that exist; never overwrites."""
+    provider = _get_path(raw, "data.win.system.providerName")
+    code = _get_path(raw, "data.win.system.eventID")
+    if provider is not None:
+        ev.provider = str(provider)
+    if code is not None:
+        ev.event_code = str(code)
+    if ev.source_type == "suricata":
+        def text(path: str) -> Optional[str]:
+            v = _get_path(raw, path)
+            return None if v is None else str(v)
+        ev.signature = text("data.alert.signature")
+        ev.signature_id = text("data.alert.signature_id")
+        ev.signature_category = text("data.alert.category")
+        ev.dns_query = text("data.dns.rrname")
+        ev.tls_sni = text("data.tls.sni")
+        ev.http_host = text("data.http.hostname")
 
 
 def _fill_sysmon_extras(raw: Dict[str, Any], ev: NormalizedEvent) -> None:
@@ -326,6 +406,7 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
             raw_ref=str(raw_id),
         )
         _fill_sysmon_extras(raw, event)
+        _fill_context_fields(raw, event)
         event.process_name = _clean_win_text(event.process_name)
         event.parent_process_name = _clean_win_text(event.parent_process_name)
         event.target_process_name = _clean_win_text(event.target_process_name)
@@ -468,16 +549,99 @@ def _suricata_internal_known_port(ev: NormalizedEvent, params: Dict[str, Any]) -
            not _is_external_ip(ev.dest_ip) and not _is_external_ip(ev.src_ip)
 
 
-def _ghosts_lineage(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
-    """True if the event belongs to a process that is, or descends from, a GHOSTS process.
+def _allowlisted_lineage(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """True if the event belongs to a process that is, or descends from, an allowlisted
+    benign automation tool (the tool names live only in noise_rules.yaml, never in output).
     The flag is computed once per run by _mark_lineage() inside apply_noise_rules()."""
     return bool(getattr(ev, "_lineage_noise", False))
 
 
+# ---------------------------------------------------------------------------
+# Baseline fingerprints (behaviour seen in an attack-free run)
+# ---------------------------------------------------------------------------
+
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _norm_cmd(cmd: Optional[str]) -> str:
+    """Lower-case, collapse spaces, blank out values that change every run (GUIDs, hex, long numbers)."""
+    c = re.sub(r"\s+", " ", (cmd or "").lower()).strip()
+    c = _GUID_RE.sub("<guid>", c)
+    c = re.sub(r"\b0x[0-9a-f]+\b", "<hex>", c)
+    return re.sub(r"\d{4,}", "<n>", c)
+
+
+def process_fingerprint(ev: NormalizedEvent) -> Optional[str]:
+    """
+    "What ran": program file name + normalised command line. Deliberately NOT included:
+    pid, timestamps, user, and the PARENT process (the same command is the same behaviour
+    whatever started it). Returns None for events with no meaningful fingerprint
+    (only process starts are fingerprinted).
+    """
+    if ev.event_kind != "process_create" or not ev.process_name:
+        return None
+    base = ev.process_name.replace("\\", "/").split("/")[-1].lower()
+    return f"proc|{base}|{_norm_cmd(ev.command_line)}"
+
+
+def build_baseline_fingerprints(events: List[NormalizedEvent]) -> Dict[str, int]:
+    """Count the fingerprints seen in an attack-free run."""
+    counts: Dict[str, int] = {}
+    for ev in events:
+        fp = process_fingerprint(ev)
+        if fp:
+            counts[fp] = counts.get(fp, 0) + 1
+    return counts
+
+
+_BASELINE_CACHE: Dict[str, Dict[str, int]] = {}
+
+
+def load_baseline(path: Path = DEFAULT_BASELINE) -> Dict[str, int]:
+    """fingerprint -> count. Missing file -> {} (the rule then does nothing)."""
+    key = str(path)
+    if key not in _BASELINE_CACHE:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                _BASELINE_CACHE[key] = json.load(f).get("fingerprints", {})
+        except FileNotFoundError:
+            logger.warning("Baseline file not found (%s); baseline rule disabled.", path)
+            _BASELINE_CACHE[key] = {}
+    return _BASELINE_CACHE[key]
+
+
+def _matches_baseline_fingerprint(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """
+    True if this process start has exactly the same program + command line as one seen
+    in the attack-free baseline run. High-severity alerts are never flagged
+    (params.never_flag_level, default 10), the same rule noise.py uses.
+    params: baseline_file (name inside this folder), min_count (default 1),
+            fingerprints (optional inline dict/list, used by tests).
+    """
+    if ev.rule_level is not None and ev.rule_level >= params.get("never_flag_level", 10):
+        return False
+    fp = process_fingerprint(ev)
+    if fp is None:
+        return False
+    inline = params.get("fingerprints")
+    if inline is not None:
+        known = {k: 1 for k in inline} if not isinstance(inline, dict) else inline
+    else:
+        known = load_baseline(THIS_DIR / params.get("baseline_file", DEFAULT_BASELINE.name))
+    return known.get(fp, 0) >= params.get("min_count", 1)
+
+
+def _all_events_of_source(ev: NormalizedEvent, params: Dict[str, Any]) -> bool:
+    """Matches every event; the rule's source_types decides which events that is."""
+    return True
+
+
 NOISE_MATCHERS = {
+    "all_events_of_source": _all_events_of_source,
     "suricata_event_type_is": _suricata_event_type_is,
     "suricata_internal_known_port": _suricata_internal_known_port,
-    "ghosts_lineage": _ghosts_lineage,
+    "allowlisted_lineage": _allowlisted_lineage,
+    "matches_baseline_fingerprint": _matches_baseline_fingerprint,
 }
 
 
@@ -570,6 +734,13 @@ def _mark_lineage(events: List[NormalizedEvent], markers: List[str]) -> None:
             tainted[ev._parent_instance] = True                                   # type: ignore[attr-defined]
         tainted[ev._instance] = tainted.get(ev._instance, False) or parent_tainted or hit(ev.process_name)  # type: ignore[attr-defined]
 
+    # Any event whose OWN program is a marker program is covered too, even when the start of that
+    # process was not seen (it began before the log, or only its file / registry / DNS events exist).
+    for ev in events:
+        inst = getattr(ev, "_instance", None)
+        if inst is not None and hit(ev.process_name):
+            tainted[inst] = True
+
     for ev in events:
         inst = getattr(ev, "_instance", None)
         if inst is not None and tainted.get(inst):
@@ -590,7 +761,7 @@ def apply_noise_rules(
 
     lineage_markers: List[str] = []
     for rule in rules:
-        if rule.get("match") == "ghosts_lineage":
+        if rule.get("match") == "allowlisted_lineage":
             lineage_markers.extend(rule.get("params", {}).get("markers", []))
     if lineage_markers:
         _mark_lineage(events, lineage_markers)
@@ -637,15 +808,52 @@ class _UnionFind:
             self.parent[rb] = ra
 
 
+def _segment_by_time(idxs: List[int], non_noise: List[NormalizedEvent]) -> List[List[int]]:
+    """Split one entity cluster into time segments: start a new segment after a pause longer than
+    GROUP_SPLIT_GAP_SECONDS, or when the segment would exceed GROUP_MAX_SPAN_SECONDS or GROUP_MAX_EVENTS."""
+    ordered = sorted(idxs, key=lambda i: non_noise[i].ts)
+    segs: List[List[int]] = []
+    cur: List[int] = []
+    cur_start = last_t = 0.0
+    for i in ordered:
+        t = datetime.fromisoformat(non_noise[i].ts).timestamp()
+        if cur and (t - last_t > GROUP_SPLIT_GAP_SECONDS
+                    or t - cur_start > GROUP_MAX_SPAN_SECONDS
+                    or len(cur) >= GROUP_MAX_EVENTS):
+            segs.append(cur)
+            cur = []
+        if not cur:
+            cur_start = t
+        cur.append(i)
+        last_t = t
+    if cur:
+        segs.append(cur)
+    return segs
+
+
 def _build_groups(
     non_noise: List[NormalizedEvent],
     uf: _UnionFind,
     noise_events: Optional[List[NormalizedEvent]],
     reason: str,
+    split: bool = False,
 ) -> List[IncidentGroup]:
-    clusters: Dict[int, List[int]] = {}
+    raw_clusters: Dict[int, List[int]] = {}
     for i in range(len(non_noise)):
-        clusters.setdefault(uf.find(i), []).append(i)
+        raw_clusters.setdefault(uf.find(i), []).append(i)
+
+    # entity mode: cut each entity cluster into time segments (pause / span / size limits)
+    clusters: Dict[Tuple[int, int], List[int]] = {}
+    was_split: set = set()
+    for root, idxs in raw_clusters.items():
+        if not split:
+            clusters[(root, 0)] = idxs
+            continue
+        segs = _segment_by_time(idxs, non_noise)
+        for n, seg in enumerate(segs):
+            clusters[(root, n)] = seg
+            if len(segs) > 1:
+                was_split.add((root, n))
 
     noise_by_host: Dict[str, List[Tuple[datetime, str]]] = {}
     for nev in noise_events or []:
@@ -653,7 +861,7 @@ def _build_groups(
             noise_by_host.setdefault(nev.host, []).append((datetime.fromisoformat(nev.ts), nev.event_id))
 
     groups: List[IncidentGroup] = []
-    for cluster_idxs in clusters.values():
+    for ckey, cluster_idxs in clusters.items():
         cluster_events = [non_noise[i] for i in cluster_idxs]
         cluster_events.sort(key=lambda e: e.ts)
         hosts = sorted({e.host for e in cluster_events if e.host})
@@ -679,7 +887,7 @@ def _build_groups(
             end_ts=cluster_events[-1].ts if cluster_events else None,
             event_ids=event_ids,
             shared_entities={"users": users, "ips": ips},
-            group_reason=reason,
+            group_reason=reason + ("+time_segmented" if ckey in was_split else ""),
             counts={"event_count": len(cluster_events)},
             nearby_noise_event_ids=nearby_noise_ids,
         ))
@@ -811,8 +1019,9 @@ def group_events(
 
     mode="time"   (default, original behaviour): same-host time gap, shared
                   user+ip, parent->child pid. On a dense run this merges everything.
-    mode="entity" (used by run_pipeline): process trees + shared entities;
-                  time is only used to attach/limit links. See _group_by_entities.
+    mode="entity" (used by run_pipeline): process trees + shared entities, then each
+                  entity group is cut into time segments (pause/span/size limits) so a
+                  long-running agent does not become one huge group. See _group_by_entities.
     """
     if mode == "entity":
         assign_process_instances(events)
@@ -826,7 +1035,7 @@ def group_events(
         reason = _group_by_time_and_entities(non_noise, uf, time_gap_seconds)
     else:
         raise ValueError(f"Unknown grouping mode: {mode!r}")
-    return _build_groups(non_noise, uf, noise_events, reason)
+    return _build_groups(non_noise, uf, noise_events, reason, split=(mode == "entity"))
 
 
 # ---------------------------------------------------------------------------
