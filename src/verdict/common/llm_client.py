@@ -5,7 +5,7 @@ import re
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from verdict.common.scrub import scrub
+from verdict.common.scrub import Pseudonymizer, scrub
 
 load_dotenv()
 
@@ -35,6 +35,7 @@ class LLMClient:
 
     def __init__(self, layer: str | None = None):
         self.layer = layer
+        self.pseudonymizer = Pseudonymizer()
         self.usage = {
             "calls": 0,
             "prompt_tokens": 0,
@@ -72,8 +73,10 @@ class LLMClient:
         self.usage["completion_tokens"] += self._usage_value(usage, "completion_tokens")
 
     def chat_json(self, system: str, user: str, retries: int = 2) -> dict:
-        if self.external:  # scrub only when data leaves the machine
-            system, user = scrub(system), scrub(user)
+        system, user = scrub(system), scrub(user)
+        if self.external:
+            system = self.pseudonymizer.pseudonymize(system)
+            user = self.pseudonymizer.pseudonymize(user)
         last_err = None
         for _ in range(retries + 1):
             kwargs = {
@@ -91,7 +94,10 @@ class LLMClient:
             resp = self.client.chat.completions.create(**kwargs)
             self._record_usage(resp)
             try:
-                return self._parse(resp.choices[0].message.content)
+                parsed = self._parse(resp.choices[0].message.content)
+                if self.external:
+                    return self.pseudonymizer.restore_value(parsed)
+                return parsed
             except ValueError as e:
                 last_err = e
                 user += "\n\nYour last reply was not valid JSON. Return ONLY one JSON object."

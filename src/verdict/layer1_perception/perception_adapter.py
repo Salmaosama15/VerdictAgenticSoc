@@ -1,11 +1,12 @@
-"""Task #6 bridge to Farah's preprocessor and Carol's EvidenceFetcher.
+"""Bridge the preprocessor and bounded evidence collector into the perception pipeline.
 
-The caller supplies trusted raw incident seeds and the authorized collector.
-No new backend, no external API calls, no automatic gap closure by log count.
+The caller supplies scoped incident seeds and the authorized collector. The collector may
+use an external planner only when its explicit permission gate is enabled.
 """
 
 from copy import deepcopy
 
+from verdict.common.scrub import exception_audit
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_tools import unpack_payload
 from verdict.layer1_perception.strict_query_guard import normalize_time
@@ -75,8 +76,9 @@ class PerceptionFetcher:
         try:
             return self.local_reviewer.review(gaps, [rows[eid] for eid in self.events])
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            error_details = exception_audit(exc)
             return {gap: {'status': 'review_error', 'evidence_ids': [],
-                          'error_type': type(exc).__name__} for gap in gaps}
+                          **error_details} for gap in gaps}
 
     @staticmethod
     def local_resolutions(review):
@@ -101,6 +103,7 @@ class PerceptionFetcher:
         gaps = list(result['remaining_missing_evidence'])
         resolved = {}
         assessor_error = None
+        assessor_error_message = None
         if self.assessor is not None and delivered_ids:
             try:
                 decisions = self.assessor(deepcopy(gaps), deepcopy(list(self.events.values())),
@@ -113,7 +116,9 @@ class PerceptionFetcher:
                             resolved[gap] = list(dict.fromkeys(refs))
             except Exception as exc:  # noqa: BLE001 - fail closed at trusted reviewer boundary
                 # An unavailable reviewer cannot imply evidence sufficiency.
-                assessor_error = type(exc).__name__
+                error_details = exception_audit(exc)
+                assessor_error = error_details["error_type"]
+                assessor_error_message = error_details["error_message"]
         local_review = self.review_local(gaps)
         resolved.update(self.local_resolutions(local_review))
         remaining = [gap for gap in gaps if gap not in resolved]
@@ -126,6 +131,7 @@ class PerceptionFetcher:
             'resolved_gap_evidence': resolved,
             'local_field_review': local_review,
             'assessor_error': assessor_error,
+            'assessor_error_message': assessor_error_message,
             'new_event_ids': sorted(delivered_ids),
             'budgets': {k: v for k, v in result.items() if k.startswith('remaining_') and type(v) is int},
         })

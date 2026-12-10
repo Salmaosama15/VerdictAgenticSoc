@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from verdict.common.scrub import exception_audit, redact_structure, scrub
 from verdict.common.serialization import SerializationStats, to_jsonable
 from verdict.knowledge.vector_store import VectorStore
 from verdict.layer1_perception.evidence_collector import EvidenceCollector
@@ -23,6 +24,52 @@ from verdict.perception.enrichment import (
 )
 
 DEFAULT_PLANNER_BUDGET = 5
+_OUTPUT_EVENT_FIELDS = (
+    "event_id",
+    "host",
+    "timestamp",
+    "source_type",
+    "event_kind",
+    "process_name",
+    "parent_process_name",
+    "target_process_name",
+    "command_line",
+    "message",
+    "rule_id",
+    "rule_description",
+    "mitre_ids",
+    "technique_ids",
+    "is_noise",
+    "is_benign_noise",
+)
+
+
+def _minimize_retrieved_evidence(
+    events: list[dict[str, Any]],
+    stored_rows: dict[str, dict[str, Any]],
+    include_raw_payloads: bool,
+) -> list[dict[str, Any]]:
+    """Keep useful normalized evidence fields and opt-in, redacted raw payloads."""
+    minimized: list[dict[str, Any]] = []
+    for event in events:
+        item = {
+            key: event[key]
+            for key in _OUTPUT_EVENT_FIELDS
+            if key in event
+        }
+        if "source_type" not in item and "source" in event:
+            item["source_type"] = event["source"]
+        if "command_line" in item:
+            item["command_line"] = scrub(str(item["command_line"]))
+        if "message" in item:
+            item["message"] = scrub(str(item["message"]))
+        if include_raw_payloads:
+            event_id = event.get("event_id")
+            stored = stored_rows.get(event_id) if isinstance(event_id, str) else None
+            if stored is not None and "payload" in stored:
+                item["payload"] = redact_structure(stored["payload"])
+        minimized.append(item)
+    return minimized
 
 
 _REASSESSMENT_SYSTEM = """You are a conservative defensive SOC evidence reviewer.
@@ -167,7 +214,7 @@ def _build_semantic_reassessor(client: Any, collector: EvidenceCollector):
         except Exception as exc:
             audit.append({
                 "status": "error",
-                "error_type": type(exc).__name__,
+                **exception_audit(exc),
                 "retrieved_event_count": len(rows),
                 "provider_usage": usage_delta(before, usage_snapshot(client)),
             })
@@ -231,6 +278,7 @@ class Layer1Orchestrator:
         shared_store: Any = None,
         reassessor: Any = None,
         max_iterations: int = 3,
+        include_raw_payloads: bool = False,
     ) -> None:
         self.db = Path(db)
         self.manifest = Path(manifest)
@@ -249,6 +297,9 @@ class Layer1Orchestrator:
         self.shared_store = shared_store
         self.reassessor = reassessor
         self.max_iterations = max_iterations
+        if type(include_raw_payloads) is not bool:
+            raise TypeError("include_raw_payloads must be a bool")
+        self.include_raw_payloads = include_raw_payloads
 
     def run(self) -> dict[str, Any]:
         scope = open_run_scope(
@@ -259,6 +310,13 @@ class Layer1Orchestrator:
             start=self.start,
             end=self.end,
         )
+        for configured_client in (self.llm, self.planner_client):
+            provider_client = getattr(configured_client, "client", configured_client)
+            pseudonymizer = getattr(provider_client, "pseudonymizer", None)
+            register_host = getattr(pseudonymizer, "register_host", None)
+            if callable(register_host):
+                for host in sorted(scope.hosts):
+                    register_host(host)
         raw_events = _load_raw_events(self.db, scope.hosts, scope.start, scope.end)
         if not raw_events:
             raise ValueError("No authorized Perception telemetry in the selected run scope")
@@ -399,7 +457,14 @@ class Layer1Orchestrator:
                     entry for iteration in collection_history
                     for entry in iteration["query_audit"]
                 ],
-                "retrieved_evidence": list(fetcher.events.values()),
+                "retrieved_evidence": _minimize_retrieved_evidence(
+                    list(fetcher.events.values()),
+                    {
+                        **collector.initial_evidence,
+                        **collector.retrieved_evidence,
+                    },
+                    self.include_raw_payloads,
+                ),
                 "pivot_candidates": [
                     candidate for iteration in collection_history
                     for candidate in iteration["pivot_candidates"]
@@ -411,9 +476,14 @@ class Layer1Orchestrator:
                     dict(entry) for entry in semantic_reassessment_audit
                 ],
             },
+            "raw_payload_included": self.include_raw_payloads,
         }, stats=serialization_stats)
         if not isinstance(result, dict):
             raise TypeError("Layer 1 output must serialize to a JSON object")
+        redacted_result = redact_structure(result)
+        if not isinstance(redacted_result, dict):
+            raise TypeError("Layer 1 output must remain a JSON object after redaction")
+        result = redacted_result
         if serialization_stats.non_finite_floats:
             audit_entry = {
                 "step": "serialization",

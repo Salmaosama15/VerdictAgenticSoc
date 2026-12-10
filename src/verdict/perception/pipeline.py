@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from verdict.common.scrub import exception_audit
 from verdict.perception.apt_profiler import build_profile
 from verdict.perception.router import (
     decide_route,
@@ -215,7 +216,7 @@ class PerceptionPipeline:
                 AuditEntry(
                     step="prior_techniques_unavailable",
                     detail="Shared store reader failed; continuing without stored prior techniques",
-                    metadata={"error": repr(exc)},
+                    metadata=exception_audit(exc),
                 )
             )
 
@@ -302,7 +303,7 @@ class PerceptionPipeline:
                     iteration=iterations_used,
                 ) or {}
             except Exception as exc:  # noqa: BLE001 - evidence retrieval is an external boundary
-                error_type = type(exc).__name__
+                error_details = exception_audit(exc)
                 final_sufficiency = evaluate_sufficiency(
                     missing_evidence=working_gaps,
                     iterations_used=iterations_used,
@@ -315,7 +316,7 @@ class PerceptionPipeline:
                         detail="Adaptive evidence collection failed; remaining gaps stay unresolved",
                         metadata={
                             "iteration": iterations_used,
-                            "error_type": error_type,
+                            **error_details,
                             "remaining_gaps": list(working_gaps),
                         },
                     )
@@ -555,7 +556,7 @@ class PerceptionPipeline:
                 feedback_log=self.recorded_feedback,
             )
         except Exception as exc:
-            self._record_feedback_audit("failed", feedback, type(exc).__name__)
+            self._record_feedback_audit("failed", feedback, exception_audit(exc))
             raise
         status = "persisted" if self.shared_store is not None else "local_only"
         self._record_feedback_audit(status, feedback, None)
@@ -565,7 +566,7 @@ class PerceptionPipeline:
         self,
         status: str,
         feedback: FeedbackRecord,
-        error_type: str | None,
+        error_details: dict[str, str] | None,
     ) -> None:
         entry = {
             "step": "feedback_persistence",
@@ -574,7 +575,7 @@ class PerceptionPipeline:
                 "status": status,
                 "incident_id": feedback.incident_id,
                 "feedback_type": feedback.feedback_type,
-                "error_type": error_type,
+                **(error_details or {"error_type": None, "error_message": None}),
             },
         }
         if self._latest_output is not None:

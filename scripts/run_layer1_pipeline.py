@@ -26,6 +26,11 @@ def main() -> int:
     parser.add_argument("--chroma")
     parser.add_argument("--output", type=Path)
     parser.add_argument(
+        "--include-raw-payloads",
+        action="store_true",
+        help="Include secret-redacted raw event payloads in the output",
+    )
+    parser.add_argument(
         "--allow-external",
         action="store_true",
         help="Authorize external LLM enrichment, query planning, and semantic gap reassessment",
@@ -57,6 +62,7 @@ def main() -> int:
         llm=llm,
         planner_client=planner_client,
         max_iterations=args.max_iterations,
+        include_raw_payloads=args.include_raw_payloads,
     )
     result = orchestrator.run()
     rendered = dumps_strict(result)

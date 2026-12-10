@@ -162,15 +162,19 @@ def test_cli_prints_strict_json_when_output_path_is_omitted(tmp_path, monkeypatc
             END,
             "--chroma",
             str(tmp_path / "chroma"),
+            "--include-raw-payloads",
         ],
     )
 
     assert run_layer1_pipeline.main() == 0
-    def reject_constant(value):
+
+    def reject_constant(value: str) -> None:
         raise ValueError(value)
 
     result = json.loads(capsys.readouterr().out, parse_constant=reject_constant)
     assert result["timeline"]
+    assert result["raw_payload_included"] is True
+    assert result["nona_collection"]["retrieved_evidence"][0]["payload"]
 
 
 def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
@@ -184,6 +188,95 @@ def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
     assert orchestrator_module._load_raw_events(
         db, frozenset({"host-a"}), START, END
     ) == []
+
+
+def test_output_redacts_and_minimizes_retrieved_evidence(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+    with sqlite3.connect(db) as connection:
+        payload = json.loads(
+            connection.execute(
+                "SELECT payload FROM raw_events WHERE event_id='canonical-1'"
+            ).fetchone()[0]
+        )
+        payload["data"]["win"]["eventdata"]["commandLine"] = (
+            "powershell.exe -pass command-secret"
+        )
+        payload["credentials"] = {
+            "password": "payload-secret",
+            "token": "payload-token",
+            "access_token": "access-token-secret",
+            "ntlm_hash": "0123456789abcdef0123456789abcdef",
+        }
+        connection.execute(
+            "UPDATE raw_events SET payload=? WHERE event_id='canonical-1'",
+            (json.dumps(payload),),
+        )
+    policy_data = json.loads(policy.read_text(encoding="utf-8"))
+    policy_data["database_sha256"] = file_sha256(db)
+    policy.write_text(json.dumps(policy_data), encoding="utf-8")
+
+    def run(include_raw_payloads=False):
+        return Layer1Orchestrator(
+            db=db,
+            manifest=manifest,
+            inventory_policy=policy,
+            authorized_hosts={"host-a"},
+            start=START,
+            end=END,
+            chroma_path=str(tmp_path / f"chroma-{include_raw_payloads}"),
+            include_raw_payloads=include_raw_payloads,
+        ).run()
+
+    minimized = run()
+    evidence = minimized["nona_collection"]["retrieved_evidence"][0]
+    assert minimized["raw_payload_included"] is False
+    assert "payload" not in evidence
+    assert evidence["event_id"] == "canonical-1"
+    assert "command-secret" not in json.dumps(minimized)
+    assert "command_line" in evidence
+    assert "payload-secret" not in json.dumps(minimized)
+
+    included = run(include_raw_payloads=True)
+    included_evidence = included["nona_collection"]["retrieved_evidence"][0]
+    assert included["raw_payload_included"] is True
+    assert included_evidence["payload"]["credentials"] == {
+        "password": "[REDACTED]",
+        "token": "[REDACTED]",
+        "access_token": "[REDACTED]",
+        "ntlm_hash": "[REDACTED]",
+    }
+    assert "command-secret" not in json.dumps(included)
+    assert "payload-secret" not in json.dumps(included)
+    assert "access-token-secret" not in json.dumps(included)
+    assert "0123456789abcdef0123456789abcdef" not in json.dumps(included)
+
+
+def test_exception_audit_is_redacted_in_orchestrator_output(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+
+    class BrokenReader:
+        def get_confirmed_techniques(self, incident_id=None):
+            raise RuntimeError("password=seeded-audit-secret")
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        chroma_path=str(tmp_path / "chroma"),
+        shared_store=BrokenReader(),
+    ).run()
+    audit_json = json.dumps(result["audit_trail"])
+    error_entry = next(
+        entry for entry in result["audit_trail"]
+        if entry["step"] == "prior_techniques_unavailable"
+    )
+
+    assert error_entry["metadata"]["error_type"] == "RuntimeError"
+    assert "seeded-audit-secret" not in audit_json
+    assert "seeded-audit-secret" not in json.dumps(result)
 
 
 def test_offline_unsupported_gap_remains_declared(tmp_path):
