@@ -1,13 +1,13 @@
 """Unified offline/authorized Stage A -> B -> NOna -> C Layer 1 runner."""
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from verdict.common.serialization import atomic_write_text, dumps_strict
 from verdict.perception.orchestrator import Layer1Orchestrator
 
 
@@ -59,10 +59,9 @@ def main() -> int:
         max_iterations=args.max_iterations,
     )
     result = orchestrator.run()
-    rendered = json.dumps(result, indent=2, ensure_ascii=False, default=str)
+    rendered = dumps_strict(result)
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
+        atomic_write_text(args.output, rendered)
     else:
         print(rendered)
     return 0

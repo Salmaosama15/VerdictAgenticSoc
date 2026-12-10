@@ -142,6 +142,50 @@ def test_cli_serializes_complete_datetime_output(tmp_path, monkeypatch):
     assert result["audit_trail"]
 
 
+def test_cli_prints_strict_json_when_output_path_is_omitted(tmp_path, monkeypatch, capsys):
+    db, manifest, policy = write_run_files(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_layer1_pipeline.py",
+            str(db),
+            "--manifest",
+            str(manifest),
+            "--inventory-policy",
+            str(policy),
+            "--hosts",
+            "host-a",
+            "--start",
+            START,
+            "--end",
+            END,
+            "--chroma",
+            str(tmp_path / "chroma"),
+        ],
+    )
+
+    assert run_layer1_pipeline.main() == 0
+    def reject_constant(value):
+        raise ValueError(value)
+
+    result = json.loads(capsys.readouterr().out, parse_constant=reject_constant)
+    assert result["timeline"]
+
+
+def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
+    db, _, _ = write_run_files(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE raw_events SET payload=? WHERE event_id=?",
+            ('{"value": NaN}', "canonical-1"),
+        )
+
+    assert orchestrator_module._load_raw_events(
+        db, frozenset({"host-a"}), START, END
+    ) == []
+
+
 def test_offline_unsupported_gap_remains_declared(tmp_path):
     db, manifest, policy = write_run_files(tmp_path)
     gap = "Whether the observed executable is authorized"
