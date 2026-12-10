@@ -793,7 +793,7 @@ def test_output_contract_and_handoff_fields() -> None:
     required = {"incident_id", "hosts", "summary", "timeline", "ttp_matches", "evidence_sufficient",
                 "iterations_used", "max_iterations", "declared_uncertainties", "candidate_controls",
                 "controls_clear", "route_to", "audit_trail", "context_refs",
-                "prior_confirmed_techniques", "clarity_confidence"}
+                "prior_confirmed_techniques", "clarity_confidence", "clarity_components"}
     assert required <= {f.name for f in dataclasses.fields(out)}
     assert (out.incident_id, out.hosts, out.context_refs) == ("inc-1", ["win1"], ["r1"])
     assert out.summary.startswith("S Grounded ATT&CK matches:")
@@ -1005,6 +1005,11 @@ def test_new_event_technique_tags_are_merged_as_grounded_hints() -> None:
     ]
     assert "Grounded ATT&CK" in out.summary
     assert 0.0 <= out.clarity_confidence <= 1.0
+    assert set(out.clarity_components) == {
+        "evidence_coverage",
+        "ttp_grounding",
+        "gap_completion",
+    }
     assert any(entry["step"] == "event_technique_hints_merged" for entry in out.audit_trail)
 
 
@@ -1048,7 +1053,17 @@ def test_clarity_confidence_reflects_grounding_and_unresolved_gaps() -> None:
     ).run(make_incident([event], hints=["T1059"], gaps=["Need corroborating logs"]))
 
     assert clear.clarity_confidence == 1.0
+    assert clear.clarity_components == {
+        "evidence_coverage": 1.0,
+        "ttp_grounding": 1.0,
+        "gap_completion": 1.0,
+    }
     assert unresolved.clarity_confidence == pytest.approx(2 / 3)
+    assert unresolved.clarity_components == {
+        "evidence_coverage": 1.0,
+        "ttp_grounding": 1.0,
+        "gap_completion": 0.0,
+    }
 
 
 def test_audit_trail_is_ordered_json_serializable_and_timestamped() -> None:

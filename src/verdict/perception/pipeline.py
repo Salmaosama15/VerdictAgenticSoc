@@ -24,6 +24,12 @@ from verdict.perception.schemas import (
 )
 from verdict.perception.sufficiency import evaluate_sufficiency, normalize_gaps
 
+CLARITY_COMPONENT_WEIGHTS = {
+    "evidence_coverage": 1 / 3,
+    "ttp_grounding": 1 / 3,
+    "gap_completion": 1 / 3,
+}
+
 
 @dataclass
 class EnrichedIncidentInput:
@@ -144,6 +150,11 @@ def _clarity_confidence(
     initial_gaps: list[str],
     remaining_gaps: list[str],
 ) -> tuple[float, dict[str, float]]:
+    """Score evidence coverage, grounded TTPs, and gap completion equally.
+
+    Clarity is an explanatory output metric; routing still uses candidate-control
+    confidence and the evidence-sufficiency decision.
+    """
     event_ids = {
         event_id
         for event in events
@@ -165,7 +176,11 @@ def _clarity_confidence(
         "ttp_grounding": min(1.0, ttp_grounding),
         "gap_completion": min(1.0, gap_completion),
     }
-    return sum(components.values()) / len(components), components
+    score = sum(
+        components[name] * weight
+        for name, weight in CLARITY_COMPONENT_WEIGHTS.items()
+    )
+    return max(0.0, min(1.0, score)), components
 
 
 def _refresh_summary(
@@ -621,6 +636,7 @@ class PerceptionPipeline:
             context_refs=working_refs,
             prior_confirmed_techniques=prior_techniques,
             clarity_confidence=clarity_confidence,
+            clarity_components=clarity_components,
         )
         self._latest_output = output
         return output

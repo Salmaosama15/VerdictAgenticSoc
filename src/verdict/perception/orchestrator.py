@@ -653,6 +653,7 @@ class Layer1Orchestrator:
             "controls_clear": output.controls_clear,
             "route_to": output.route_to,
             "clarity_confidence": output.clarity_confidence,
+            "clarity_components": output.clarity_components,
             "context_refs": output.context_refs,
             "prior_confirmed_techniques": output.prior_confirmed_techniques,
             "stage_b_validation_notes": explained.validation_notes,

@@ -139,6 +139,12 @@ def test_cli_serializes_complete_datetime_output(tmp_path, monkeypatch):
     )
     assert 0.0 <= result["clarity_confidence"] <= 1.0
     assert result["perception_output"]["clarity_confidence"] == result["clarity_confidence"]
+    assert result["clarity_components"] == result["perception_output"]["clarity_components"]
+    assert set(result["clarity_components"]) == {
+        "evidence_coverage",
+        "ttp_grounding",
+        "gap_completion",
+    }
     assert "Grounded ATT&CK" in result["summary"]
     assert result["perception_output"]["summary"] == result["summary"]
     assert result["ttp_matches"]
