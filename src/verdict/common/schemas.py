@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 
 class Event(BaseModel):
+    event_id: str | None = None  # canonical ID, assigned once at ingestion
     ts: datetime
     host: str
     user: str | None = None
