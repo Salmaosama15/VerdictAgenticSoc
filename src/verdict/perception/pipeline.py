@@ -552,10 +552,21 @@ class PerceptionPipeline:
         if self.generate_candidate_controls and not working_controls:
             from verdict.perception.control_mapper import map_candidate_controls
 
+            event_hosts = {}
+            for event in working_events:
+                event_id = extract_event_id(event)
+                host = event.get("host")
+                if not isinstance(host, str) or not host.strip():
+                    agent = event.get("agent")
+                    host = agent.get("name") if isinstance(agent, Mapping) else None
+                if event_id and isinstance(host, str) and host.strip():
+                    event_hosts[event_id] = host
+
             working_controls = map_candidate_controls(
                 profile.ttp_matches,
                 working_hosts,
                 evidence_sufficient=final_sufficiency.evidence_sufficient,
+                event_hosts=event_hosts,
             )
             audit.append(
                 AuditEntry(

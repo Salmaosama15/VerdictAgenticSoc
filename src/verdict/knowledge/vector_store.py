@@ -1,6 +1,7 @@
 import os
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import chromadb
 
@@ -78,9 +79,10 @@ class VectorStore:
             {str(value).strip().upper() for value in record.confirmed_techniques
              if isinstance(value, str) and str(value).strip()}
         )
+        feedback_id = f"FB:{incident_id}:{uuid4().hex}"
         self.upsert(
             self.shared,
-            [f"FB:{incident_id}"],
+            [feedback_id],
             [(
                 f"Past incident {incident_id}: {record.notes}\n"
                 f"TTPs: {', '.join(techniques)}\n"

@@ -1008,6 +1008,35 @@ def test_new_event_technique_tags_are_merged_as_grounded_hints() -> None:
     assert any(entry["step"] == "event_technique_hints_merged" for entry in out.audit_trail)
 
 
+def test_generated_controls_target_hosts_of_supporting_events() -> None:
+    incident = make_incident(
+        [
+            ev("host-a-event", at(0), host="host-a", technique="T1059"),
+            ev("host-b-event", at(1), host="host-b", technique="T1059"),
+        ],
+        hosts=["host-a", "host-b", "unrelated-host"],
+        hints=[
+            {
+                "technique_id": "T1059",
+                "supporting_event_ids": ["host-a-event", "host-b-event"],
+            }
+        ],
+    )
+
+    output = PerceptionPipeline(
+        strict_technique_grounding=True,
+        generate_candidate_controls=True,
+    ).run(incident)
+
+    assert {
+        control.target_host for control in output.candidate_controls
+    } == {"host-a", "host-b"}
+    assert {
+        control.control_id for control in output.candidate_controls
+    } == {"C-T1059-host-a", "C-T1059-host-b"}
+    assert output.route_to == "layer_3"
+
+
 def test_clarity_confidence_reflects_grounding_and_unresolved_gaps() -> None:
     event = ev("grounded", at(0), technique="T1059")
     clear = PerceptionPipeline(strict_technique_grounding=True).run(

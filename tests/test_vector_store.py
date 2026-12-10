@@ -55,7 +55,10 @@ def test_retrieval_and_feedback(tmp_path):
     assert "MITRE:T1059.001" in hits
 
     store.add_feedback("INC-1", "encoded powershell", ["T1059.001"], "true_positive")
-    assert "FB:INC-1" in store.query(store.shared, "encoded powershell", 1)
+    assert any(
+        feedback_id.startswith("FB:INC-1:")
+        for feedback_id in store.query(store.shared, "encoded powershell", 1)
+    )
 
 
 def test_collection_counts_report_all_rag_collections(tmp_path):
@@ -107,6 +110,41 @@ def test_shared_store_is_incident_scoped(tmp_path):
     assert store.get_confirmed_techniques("INC-A") == ["T1003", "T1059.001"]
     assert store.get_confirmed_techniques("INC-B") == ["T1078"]
     assert store.get_confirmed_techniques() == ["T1003", "T1059.001", "T1078"]
+
+
+def test_feedback_is_append_only_and_reads_legacy_records(tmp_path):
+    store = VectorStore(path=str(tmp_path / "shared"))
+    store.upsert(
+        store.shared,
+        ["FB:INC-A"],
+        ["Legacy feedback"],
+        [{
+            "incident_id": "INC-A",
+            "verdict": "true_positive",
+            "feedback_type": "analyst_review",
+            "techniques": "T1003",
+        }],
+    )
+    store.record_feedback(FeedbackRecord(
+        incident_id="INC-A",
+        feedback_type="analyst_review",
+        verdict="true_positive",
+        notes="new analyst review",
+        confirmed_techniques=["T1059"],
+    ))
+    store.record_feedback(FeedbackRecord(
+        incident_id="INC-A",
+        feedback_type="verification",
+        verdict="applied_ok",
+        notes="verification",
+        confirmed_techniques=["T1078"],
+    ))
+
+    feedback_ids = store.shared.get(include=["metadatas"])["ids"]
+    assert "FB:INC-A" in feedback_ids
+    assert len(feedback_ids) == 3
+    assert len(set(feedback_ids)) == 3
+    assert store.get_confirmed_techniques("INC-A") == ["T1003", "T1059"]
 
 
 def test_shared_store_persistence_failure_does_not_add_local_feedback(tmp_path, monkeypatch):
