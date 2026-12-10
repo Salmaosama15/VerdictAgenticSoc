@@ -179,6 +179,150 @@ def test_cli_prints_strict_json_when_output_path_is_omitted(tmp_path, monkeypatc
     assert result["nona_collection"]["retrieved_evidence"][0]["payload"]
 
 
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--ttp-hint", "T1059.bad"),
+        ("--missing-evidence", ""),
+        ("--missing-evidence", "x" * 1025),
+        ("--max-iterations", "-1"),
+        ("--max-iterations", "11"),
+        ("--max-iterations", "not-an-integer"),
+    ],
+)
+def test_cli_rejects_invalid_investigation_inputs(tmp_path, monkeypatch, option, value):
+    db, manifest, policy = write_run_files(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_layer1_pipeline.py",
+            str(db),
+            "--manifest",
+            str(manifest),
+            "--inventory-policy",
+            str(policy),
+            "--hosts",
+            "host-a",
+            "--start",
+            START,
+            "--end",
+            END,
+            option,
+            value,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_layer1_pipeline.main()
+
+    assert exc_info.value.code == 2
+
+
+def test_cli_inputs_merge_stably_with_offline_stage_b(tmp_path, monkeypatch):
+    db, manifest, policy = write_run_files(tmp_path)
+    output_path = tmp_path / "merged.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_layer1_pipeline.py",
+            str(db),
+            "--manifest",
+            str(manifest),
+            "--inventory-policy",
+            str(policy),
+            "--hosts",
+            "host-a",
+            "--start",
+            START,
+            "--end",
+            END,
+            "--missing-evidence",
+            "  Need more logs  ",
+            "--missing-evidence",
+            "need MORE logs",
+            "--ttp-hint",
+            "t1059.001",
+            "--ttp-hint",
+            "T1059.001",
+            "--max-iterations",
+            "0",
+            "--chroma",
+            str(tmp_path / "chroma"),
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert run_layer1_pipeline.main() == 0
+    result = json.loads(output_path.read_text(encoding="utf-8"))
+
+    assert result["input_merge"] == {
+        "stage_b": {"missing_evidence_count": 0, "ttp_hint_count": 1},
+        "cli": {"missing_evidence_count": 2, "ttp_hint_count": 2},
+        "merged": {"missing_evidence_count": 1, "ttp_hint_count": 1},
+    }
+    assert [match["technique_id"] for match in result["ttp_matches"]] == ["T1059.001"]
+    assert any("Need more logs" in item for item in result["declared_uncertainties"])
+    assert any(entry["step"] == "input_merge" for entry in result["audit_trail"])
+
+
+def test_external_inputs_merge_with_fake_stage_b_and_ungrounded_hint_is_declared(
+    tmp_path, monkeypatch
+):
+    from verdict.perception.enrichment import ExplainedIncident, TTPHint
+
+    db, manifest, policy = write_run_files(tmp_path)
+    stage_b_result = ExplainedIncident(
+        incident_id="stage-b-incident",
+        summary="Stage B summary",
+        missing_evidence=["Need audit logs", "Shared gap"],
+        ttp_hints=[
+            TTPHint(
+                technique_id="T1059.001",
+                evidence_event_ids=["E1"],
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        orchestrator_module.Enricher,
+        "enrich",
+        lambda _self, _incident: stage_b_result,
+    )
+
+    class FakeProvider:
+        external = True
+
+        def chat_json(self, system, user, retries=0):
+            raise AssertionError("Stage B is replaced by the fake; planner should not run")
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        missing_evidence=["need AUDIT logs", "CLI gap"],
+        ttp_hints=["t1059.001", "T1003.001"],
+        allow_external=True,
+        llm=FakeProvider(),
+        max_iterations=0,
+        chroma_path=str(tmp_path / "chroma"),
+    ).run()
+
+    assert result["input_merge"] == {
+        "stage_b": {"missing_evidence_count": 2, "ttp_hint_count": 1},
+        "cli": {"missing_evidence_count": 2, "ttp_hint_count": 2},
+        "merged": {"missing_evidence_count": 3, "ttp_hint_count": 2},
+    }
+    assert [match["technique_id"] for match in result["ttp_matches"]] == ["T1059.001"]
+    assert any("CLI ATT&CK hint T1003.001" in item
+               for item in result["declared_uncertainties"])
+    assert any("Need audit logs" in item for item in result["declared_uncertainties"])
+
+
 def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
     db, _, _ = write_run_files(tmp_path)
     with sqlite3.connect(db) as connection:

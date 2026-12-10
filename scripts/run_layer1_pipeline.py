@@ -1,6 +1,7 @@
 """Unified offline/authorized Stage A -> B -> NOna -> C Layer 1 runner."""
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -9,6 +10,39 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from verdict.common.serialization import atomic_write_text, dumps_strict
 from verdict.perception.orchestrator import Layer1Orchestrator
+
+_TTP_HINT_PATTERN = re.compile(r"T\d{4}(?:\.\d{3})?")
+
+
+def _parse_ttp_hint(value: str) -> str:
+    """Validate a CLI ATT&CK technique ID and normalize its case."""
+    normalized = value.strip().upper()
+    if not _TTP_HINT_PATTERN.fullmatch(normalized):
+        raise argparse.ArgumentTypeError(
+            "TTP hints must match T1234 or T1234.001"
+        )
+    return normalized
+
+
+def _parse_missing_evidence(value: str) -> str:
+    """Validate and normalize one CLI evidence gap."""
+    normalized = value.strip()
+    if not normalized:
+        raise argparse.ArgumentTypeError("Missing-evidence entries cannot be empty")
+    if len(normalized) > 1024:
+        raise argparse.ArgumentTypeError("Missing-evidence entries cannot exceed 1024 characters")
+    return normalized
+
+
+def _parse_max_iterations(value: str) -> int:
+    """Restrict the CLI collection loop to the documented bounded range."""
+    try:
+        iterations = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("max iterations must be an integer from 0 to 10") from exc
+    if not 0 <= iterations <= 10:
+        raise argparse.ArgumentTypeError("max iterations must be between 0 and 10")
+    return iterations
 
 
 def main() -> int:
@@ -21,8 +55,22 @@ def main() -> int:
     parser.add_argument("--end", required=True)
     parser.add_argument("--group-id")
     parser.add_argument("--incident-id")
-    parser.add_argument("--missing-evidence", action="append", default=[], dest="missing_evidence")
-    parser.add_argument("--ttp-hint", action="append", default=[], dest="ttp_hints")
+    parser.add_argument(
+        "--missing-evidence",
+        action="append",
+        default=[],
+        dest="missing_evidence",
+        type=_parse_missing_evidence,
+        help="Add a non-empty evidence gap (max 1024 characters); merges with Stage B gaps",
+    )
+    parser.add_argument(
+        "--ttp-hint",
+        action="append",
+        default=[],
+        dest="ttp_hints",
+        type=_parse_ttp_hint,
+        help="Add an ATT&CK ID (T1234 or T1234.001); merges with Stage B hints",
+    )
     parser.add_argument("--chroma")
     parser.add_argument("--output", type=Path)
     parser.add_argument(
@@ -35,7 +83,12 @@ def main() -> int:
         action="store_true",
         help="Authorize external LLM enrichment, query planning, and semantic gap reassessment",
     )
-    parser.add_argument("--max-iterations", type=int, default=3)
+    parser.add_argument(
+        "--max-iterations",
+        type=_parse_max_iterations,
+        default=3,
+        help="Maximum adaptive collection iterations (0-10; default: 3)",
+    )
     args = parser.parse_args()
 
     llm = None
