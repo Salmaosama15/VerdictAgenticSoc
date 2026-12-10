@@ -1,9 +1,12 @@
 import os
 import time
+import uuid
 from pathlib import Path
 
 import chromadb
 from dotenv import load_dotenv
+
+from verdict.perception.schemas import FeedbackRecord
 
 load_dotenv()  # so CHROMA_PATH from .env is honoured even if this module is imported first
 
@@ -33,6 +36,7 @@ class VectorStore:
         self.mitre = self.db.get_or_create_collection("mitre_attack", metadata=meta, **extra)
         self.lab = self.db.get_or_create_collection("lab_context", metadata=meta, **extra)
         self.shared = self.db.get_or_create_collection("shared_store", metadata=meta, **extra)
+        self._feedback_log: list[FeedbackRecord] = []
 
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
@@ -69,14 +73,90 @@ class VectorStore:
             raise ValueError(
                 f"analyst_verdict must be one of {VALID_VERDICTS}, got {analyst_verdict!r}"
             )
-        doc = (
-            f"Past incident {_clean(incident_id, 80)}: {_clean(summary)}\n"
-            f"TTPs: {_clean(', '.join(map(str, ttps)))}\n"
-            f"Analyst verdict: {analyst_verdict}\nNote: {_clean(analyst_note)}"
+        self.record_feedback(
+            FeedbackRecord(
+                incident_id=incident_id,
+                feedback_type="analyst_review",
+                verdict=analyst_verdict,
+                notes=f"{_clean(summary)}; {_clean(analyst_note)}"
+                if analyst_note
+                else _clean(summary),
+                confirmed_techniques=ttps,
+            )
         )
+
+    def record_feedback(self, record: FeedbackRecord) -> None:
+        """Persist one feedback record and update local state only after persistence succeeds."""
+        incident_id = _clean(record.incident_id, 80)
+        verdict = _clean(record.verdict, 80).lower()
+        if not incident_id:
+            raise ValueError("Feedback incident_id cannot be empty")
+        if record.feedback_type not in ("analyst_review", "verification"):
+            raise ValueError("Invalid feedback type")
+        if not verdict:
+            raise ValueError("Feedback verdict cannot be empty")
+        if record.feedback_type == "analyst_review" and verdict not in VALID_VERDICTS:
+            raise ValueError(
+                f"analyst_review verdict must be one of {VALID_VERDICTS}, got {verdict!r}"
+            )
+
+        techniques = sorted(
+            {
+                value.strip().upper()
+                for value in record.confirmed_techniques
+                if isinstance(value, str) and value.strip()
+            }
+        )
+        base_id = f"FB:{_clean(incident_id, 80)}"
+        existing_ids = set((self.shared.get() or {}).get("ids") or [])
+        feedback_id = (
+            base_id if base_id not in existing_ids else f"{base_id}:{uuid.uuid4().hex}"
+        )
+        feedback_type = record.feedback_type
+        note = _clean(record.notes)
+        reviewer = _clean(record.reviewer, 80)
         self.upsert(
             self.shared,
-            [f"FB:{incident_id}"],
-            [doc],
-            [{"verdict": analyst_verdict, "ts": int(time.time())}],
+            [feedback_id],
+            [
+                (
+                    f"Past incident {incident_id}: {note}\n"
+                    f"TTPs: {', '.join(techniques)}\n"
+                    f"Feedback type: {feedback_type}\n"
+                    f"Verdict: {verdict}; Reviewer: {reviewer}"
+                )
+            ],
+            [
+                {
+                    "incident_id": incident_id,
+                    "verdict": verdict,
+                    "feedback_type": feedback_type,
+                    "techniques": ",".join(techniques),
+                    "ts": int(time.time()),
+                }
+            ],
         )
+        self._feedback_log.append(record)
+
+    def get_confirmed_techniques(self, incident_id: str | None = None) -> list[str]:
+        """Return true-positive confirmed techniques, optionally restricted to one incident."""
+        stored = self.shared.get(include=["metadatas"])
+        metadatas = stored.get("metadatas") or []
+        techniques = []
+        seen = set()
+        for metadata in metadatas:
+            if not isinstance(metadata, dict):
+                continue
+            if str(metadata.get("verdict", "")).strip().lower() != "true_positive":
+                continue
+            if metadata.get("feedback_type") != "analyst_review":
+                continue
+            stored_incident = str(metadata.get("incident_id", "")).strip()
+            if incident_id is not None and stored_incident != incident_id:
+                continue
+            for technique in str(metadata.get("techniques", "")).split(","):
+                normalized = technique.strip().upper()
+                if normalized and normalized not in seen:
+                    seen.add(normalized)
+                    techniques.append(normalized)
+        return sorted(techniques)

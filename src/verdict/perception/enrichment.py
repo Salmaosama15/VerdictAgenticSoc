@@ -4,7 +4,7 @@ import math
 import os
 import re
 import secrets
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +13,8 @@ from verdict.common.prompts import load_prompt
 from verdict.common.schemas import Event, Incident
 from verdict.knowledge.vector_store import VectorStore
 from verdict.perception.gaps import DEGRADED_GAP
+from verdict.perception.pipeline import EnrichedIncidentInput
+from verdict.perception.schemas import parse_timestamp
 
 MAX_EVENTS = 40
 LINE_CAP = 1200  # max chars of one event line in the prompt
@@ -31,7 +33,7 @@ PROMPT_VERSION = _PROMPT.version
 class TTPHint(BaseModel):
     technique_id: str
     justification: str = ""
-    evidence_event_ids: list[str] = []  # per-call labels (E1, E2...); see evidence_map
+    evidence_event_ids: list[str] = Field(default_factory=list)  # per-call labels (E1, E2...)
 
 
 class ExplainedIncident(BaseModel):
@@ -41,14 +43,39 @@ class ExplainedIncident(BaseModel):
     # ADVISORY ONLY: never suppress or downgrade an incident because of this flag.
     likely_benign: bool = False
     confidence: float = Field(0.0, ge=0, le=1)  # model's own hint, not a calibrated probability
-    ttp_hints: list[TTPHint] = []  # hints only; the profiler re-verifies them
-    missing_evidence: list[str] = []  # input for adaptive evidence collection
-    context_refs: list[str] = []  # e.g. MITRE:T1059.001, LAB:lab.md:3, FB:INC-7
-    validation_notes: list[str] = []  # what we dropped / limited, and why
+    ttp_hints: list[TTPHint] = Field(default_factory=list)  # hints only; profiler re-verifies
+    missing_evidence: list[str] = Field(default_factory=list)  # adaptive collection input
+    context_refs: list[str] = Field(default_factory=list)
+    validation_notes: list[str] = Field(default_factory=list)
     status: Literal["ok", "degraded"] = "ok"  # degraded = LLM unavailable, rule-based fallback
     prompt_version: str = PROMPT_VERSION
-    evidence_map: dict[str, str] = {}  # prompt label (E1) -> stable event id (EV-...)
-    llm_usage: dict[str, int] = {}  # prompt/completion tokens of the call
+    evidence_map: dict[str, str] = Field(default_factory=dict)
+    llm_usage: dict[str, int] = Field(default_factory=dict)
+
+
+class _MissingEvidenceType(TypeError, ValueError):
+    """Compatibility exception for malformed missing-evidence types."""
+
+
+def validate_missing_evidence_response(out: Any) -> list[str]:
+    """Require an explicit, well-formed missing-evidence list from Stage B."""
+    if not isinstance(out, dict):
+        raise _MissingEvidenceType("Stage B response must be a JSON object")
+    if "missing_evidence" not in out:
+        raise ValueError("Stage B response is missing required missing_evidence")
+    gaps = out["missing_evidence"]
+    if not isinstance(gaps, list):
+        raise _MissingEvidenceType("Stage B missing_evidence must be a list")
+    validated = []
+    for gap in gaps:
+        if not isinstance(gap, str) or not gap.strip():
+            raise ValueError("Stage B missing_evidence entries must be non-empty strings")
+        gap = gap.strip()
+        if len(gap) > 1024:
+            raise ValueError("Stage B missing_evidence entry exceeds 1024 characters")
+        if gap not in validated:
+            validated.append(gap)
+    return validated
 
 
 TEXT_KEYS = (
@@ -282,6 +309,13 @@ class Enricher:
             return self._degraded(incident, type(e).__name__, notes)
         if not isinstance(out, dict):
             return self._degraded(incident, "NonObjectOutput", notes)
+        try:
+            validated_gaps = validate_missing_evidence_response(out)
+        except (TypeError, ValueError) as exc:
+            notes.append(
+                f"Invalid missing_evidence response ({type(exc).__name__}); valid strings retained"
+            )
+            validated_gaps = _clean_gaps(out.get("missing_evidence"))
 
         hints: dict[str, TTPHint] = {}
         for h in out.get("ttp_hints") or []:
@@ -326,9 +360,133 @@ class Enricher:
             likely_benign=benign,
             confidence=confidence,
             ttp_hints=list(hints.values()),
-            missing_evidence=_clean_gaps(out.get("missing_evidence")),
+            missing_evidence=_clean_gaps(validated_gaps),
             context_refs=list(ctx),
             validation_notes=notes,
             evidence_map={eid: stable_event_id(e) for eid, e in ids.items()},
             llm_usage=dict(getattr(llm, "last_usage", None) or {}),
         )
+
+
+def _normalized_to_common_event(nev: Any) -> Event | None:
+    """Convert a preprocessor NormalizedEvent into a common Event; drop events without valid timestamps."""
+    raw_dict = nev.to_dict() if hasattr(nev, "to_dict") else dict(nev)
+    ts_val = getattr(nev, "ts", None) or raw_dict.get("ts")
+    if not ts_val:
+        return None
+    try:
+        ts_dt = parse_timestamp(ts_val)
+    except (TypeError, ValueError):
+        return None
+    mitre_ids = list(getattr(nev, "mitre_ids", None) or raw_dict.get("mitre_ids") or [])
+    raw_source = str(getattr(nev, "source_type", None) or raw_dict.get("source_type") or "").lower()
+    if "sysmon" in raw_source:
+        mapped_source = "sysmon"
+    elif "wazuh" in raw_source:
+        mapped_source = "wazuh"
+    elif "suricata" in raw_source:
+        mapped_source = "suricata"
+    else:
+        mapped_source = "other"
+    return Event(
+        ts=ts_dt,
+        host=getattr(nev, "host", None) or raw_dict.get("host") or "unknown-host",
+        source=mapped_source,
+        event_id=getattr(nev, "event_id", None) or raw_dict.get("event_id"),
+        user=getattr(nev, "user", None) or raw_dict.get("user"),
+        rule_id=getattr(nev, "rule_id", None) or raw_dict.get("rule_id"),
+        mitre_technique=mitre_ids[0] if mitre_ids else None,
+        raw=raw_dict,
+    )
+
+
+def group_to_incident(
+    group: Any,
+    normalized_events: list[Any],
+) -> Incident:
+    """Build a RAG Incident from an IncidentGroup and its matching NormalizedEvent objects."""
+    by_id: dict[str, Any] = {}
+    for nev in normalized_events:
+        eid = getattr(nev, "event_id", None)
+        if isinstance(eid, str) and eid and eid not in by_id:
+            by_id[eid] = nev
+
+    group_event_ids = list(getattr(group, "event_ids", None) or [])
+    selected = [by_id[eid] for eid in group_event_ids if eid in by_id]
+    common_events = [
+        ev for nev in selected if (ev := _normalized_to_common_event(nev)) is not None
+    ]
+    group_id = str(getattr(group, "group_id", "INC-UNKNOWN"))
+    return Incident(incident_id=group_id, events=common_events)
+
+
+def explained_to_pipeline_input(
+    incident: Incident,
+    explained: ExplainedIncident,
+) -> EnrichedIncidentInput:
+    """Convert a common Incident + ExplainedIncident into EnrichedIncidentInput for PerceptionPipeline."""
+    prompt_events = incident.events[:MAX_EVENTS]
+    label_to_event_id = dict(explained.evidence_map)
+    pipeline_events: list[dict[str, Any]] = []
+    hosts: list[str] = []
+    seen_hosts: set[str] = set()
+
+    for ev in prompt_events:
+        raw = dict(ev.raw) if isinstance(ev.raw, dict) else {}
+        event_id = stable_event_id(ev)
+
+        host = ev.host or str(raw.get("host") or "unknown-host")
+        if host and host not in seen_hosts:
+            seen_hosts.add(host)
+            hosts.append(host)
+
+        mitre_ids = [
+            str(t)
+            for t in (raw.get("mitre_ids") or ([ev.mitre_technique] if ev.mitre_technique else []))
+            if t
+        ]
+        description = (
+            raw.get("rule_description")
+            or raw.get("command_line")
+            or raw.get("description")
+            or explained.summary
+            or f"Event {event_id} on {host}"
+        )
+
+        entry = dict(raw)
+        entry["event_id"] = event_id
+        entry["timestamp"] = ev.ts.isoformat()
+        entry["host"] = host
+        entry["source"] = ev.source
+        entry["description"] = str(description)
+        entry["technique_ids"] = mitre_ids
+        entry["is_benign_noise"] = bool(raw.get("is_noise", False))
+        pipeline_events.append(entry)
+
+    mapped_hints: list[dict[str, Any] | str] = []
+    for hint in explained.ttp_hints:
+        supporting_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for ref_id in hint.evidence_event_ids:
+            resolved = label_to_event_id.get(ref_id, ref_id)
+            if resolved not in seen_ids:
+                seen_ids.add(resolved)
+                supporting_ids.append(resolved)
+        mapped_hints.append(
+            {
+                "technique_id": hint.technique_id,
+                "supporting_event_ids": supporting_ids,
+                "justification": hint.justification,
+            }
+        )
+
+    return EnrichedIncidentInput(
+        incident_id=explained.incident_id,
+        hosts=hosts or ["unknown-host"],
+        summary=explained.summary,
+        events=pipeline_events,
+        ttp_hints=mapped_hints,
+        missing_evidence=list(explained.missing_evidence),
+        candidate_controls=[],
+        context_refs=list(explained.context_refs),
+    )

@@ -1,10 +1,12 @@
 import json
 from datetime import datetime
 
+import pytest
+
 from verdict.common.schemas import Event, Incident
 from verdict.knowledge.mitre_loader import ingest_mitre
 from verdict.knowledge.vector_store import VectorStore
-from verdict.perception.enrichment import Enricher
+from verdict.perception.enrichment import Enricher, validate_missing_evidence_response
 
 
 class FakeLLM:
@@ -94,3 +96,17 @@ def test_enrich_drops_ungrounded_ttps(tmp_path):
     assert len(result.validation_notes) == 2
     assert result.missing_evidence == ["parent process tree on WIN-01"]
     assert any(ref.startswith("MITRE:") for ref in result.context_refs)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"missing_evidence": "not-a-list"},
+        {"missing_evidence": [""]},
+        {"missing_evidence": [123]},
+    ],
+)
+def test_missing_evidence_response_is_strict(response):
+    with pytest.raises((TypeError, ValueError)):
+        validate_missing_evidence_response(response)

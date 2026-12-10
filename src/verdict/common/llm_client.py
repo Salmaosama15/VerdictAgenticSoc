@@ -110,6 +110,12 @@ class LLMClient:
         self.json_mode = os.getenv("LLM_JSON_MODE", "1") == "1"
         self.last_usage: dict[str, int] = {}
         self.total_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+        self.usage = self.total_usage
+
+    @staticmethod
+    def _usage_value(usage, name: str) -> int:
+        value = usage.get(name, 0) if isinstance(usage, dict) else getattr(usage, name, 0)
+        return value if type(value) is int and value >= 0 else 0
 
     def chat_json(self, system: str, user: str, retries: int = 2) -> dict:
         """Return one parsed JSON object. `retries` = extra attempts after invalid JSON."""
@@ -180,8 +186,8 @@ class LLMClient:
 
         usage = getattr(resp, "usage", None)
         self.last_usage = {
-            "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-            "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+            "prompt_tokens": self._usage_value(usage, "prompt_tokens"),
+            "completion_tokens": self._usage_value(usage, "completion_tokens"),
         }
         for key, value in self.last_usage.items():
             self.total_usage[key] += value
@@ -189,7 +195,7 @@ class LLMClient:
 
         if not resp.choices:
             raise LLMTransientError("empty response (no choices)")
-        if resp.choices[0].finish_reason == "length":
+        if getattr(resp.choices[0], "finish_reason", None) == "length":
             log.warning("LLM output hit max_tokens=%s; JSON may be cut off", self.max_tokens)
         return resp.choices[0].message.content or ""
 
