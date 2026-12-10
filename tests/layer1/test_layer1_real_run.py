@@ -7,7 +7,7 @@ process is flagged as noise on the APT29 lab capture.
 
 The CALDERA report is read ONLY here (tests), never by the pipeline.
 If your old test_no_caldera_attack_event_is_flagged_noise matches attack events
-by PID alone, delete it: Windows reuses PIDs, so it also counts GHOSTS processes
+by PID alone, delete it: Windows reuses PIDs, so it also counts benign processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
@@ -27,14 +27,36 @@ from verdict.layer1_perception.preprocessor import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-SMOKE01 = ROOT / "fixtures" / "apt29-run" / "sanitized" / "events.jsonl"
-CALDERA_REPORT = ROOT / "fixtures" / "apt29-run" / "ground-truth" / "caldera-report.sanitized.json"
+# Which captured runs the real-data tests use (no folder name is hard-coded).
+#  - default: every folder under fixtures/ that has BOTH sanitized/events.jsonl and
+#    ground-truth/caldera-report.sanitized.json (so a new run is picked up automatically;
+#    the baseline run has no ground truth and is skipped);
+#  - to test one run only, set VERDICT_RUN to its folder name or path (PowerShell):
+#        $env:VERDICT_RUN = "fin7-run"
+#        $env:VERDICT_RUN = "C:\\path\\to\\some-run"
+FIXTURES = ROOT / "fixtures"
+
+
+def _discover_runs():
+    chosen = os.environ.get("VERDICT_RUN")
+    if chosen:
+        p = Path(chosen)
+        if not p.is_absolute():
+            p = FIXTURES / chosen if (FIXTURES / chosen).exists() else ROOT / chosen
+        return [p]
+    return sorted(d for d in FIXTURES.glob("*")
+                  if (d / "sanitized" / "events.jsonl").exists()
+                  and (d / "ground-truth" / "caldera-report.sanitized.json").exists())
+
+
+RUNS = _discover_runs()
+
 
 BASE = datetime(2026, 11, 28, 20, 42, tzinfo=UTC)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
-GHOSTS_RULE = [{
-    "id": "ghosts-process-lineage", "description": "GHOSTS lineage",
-    "source_types": ["wazuh_sysmon", "wazuh_security"], "match": "ghosts_lineage",
+LINEAGE_RULE = [{
+    "id": "benign-automation-lineage", "description": "allowlisted benign automation lineage",
+    "source_types": ["wazuh_sysmon", "wazuh_security"], "match": "allowlisted_lineage",
     "override_soft_protection": True,
     "params": {"markers": ["ghosts.exe", "selenium-manager.exe", "deskapp"]},
 }]
@@ -57,7 +79,7 @@ def test_external_ip_ignores_ipv6_local_and_private():
         assert _is_external_ip(ip), ip
 
 
-def test_ghosts_lineage_does_not_leak_through_pid_reuse():
+def test_lineage_does_not_leak_through_pid_reuse():
     evs = [
         ev("g1", 1, process_id=1116, parent_process_id=11236, parent_process_name=SEL,
            process_name="cmd.exe", command_line="cmd /c wmic"),
@@ -70,9 +92,20 @@ def test_ghosts_lineage_does_not_leak_through_pid_reuse():
         ev("a1net", 61, event_kind="network_connection", process_id=1116),
     ]
     apply_safety_override(evs)
-    apply_noise_rules(evs, GHOSTS_RULE)
+    apply_noise_rules(evs, LINEAGE_RULE)
     flags = {e.event_id: e.is_noise for e in evs}
     assert flags == {"g1": True, "g1dns": True, "a0": False, "a1": False, "a1net": False}
+
+
+def test_events_of_a_marker_program_are_flagged_even_without_its_start_event():
+    """e.g. file events of an allowlisted tool whose process started before the log began."""
+    evs = [
+        ev("f1", 10, event_kind="file_create", process_id=50, process_name="C:\\Tools\\deskapp\\selenium-manager.exe"),
+        ev("f2", 11, event_kind="file_create", process_id=51, process_name="C:\\Windows\\other.exe"),
+    ]
+    apply_safety_override(evs)
+    apply_noise_rules(evs, LINEAGE_RULE)
+    assert evs[0].is_noise and not evs[1].is_noise
 
 
 def test_soft_protection_needs_override_but_hard_protection_never_yields():
@@ -84,10 +117,10 @@ def test_soft_protection_needs_override_but_hard_protection_never_yields():
     apply_safety_override(evs)
     assert soft._protected and not soft._hard_protected
     assert hard._hard_protected
-    apply_noise_rules(evs, GHOSTS_RULE)
+    apply_noise_rules(evs, LINEAGE_RULE)
     assert soft.is_noise and not hard.is_noise
     soft.is_noise = False
-    no_override = [dict(GHOSTS_RULE[0], override_soft_protection=False)]
+    no_override = [dict(LINEAGE_RULE[0], override_soft_protection=False)]
     apply_noise_rules(evs, no_override)
     assert not soft.is_noise
 
@@ -113,8 +146,30 @@ def test_event_ids_made_unique():
 
 # ---------- integration on the real APT29 capture ----------
 
-def _read_key():
-    report = json.loads(CALDERA_REPORT.read_text(encoding="utf-8-sig"))
+def _parse_time(v):
+    if not v:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
+def _report_path(run_dir):
+    """Prefer the sanitized report; fall back to a local-only copy (never committed)
+    named caldera-report.local.json when the sanitized one is missing or empty."""
+    gt = run_dir / "ground-truth"
+    sanitized = gt / "caldera-report.sanitized.json"
+    if sanitized.exists() and sanitized.stat().st_size > 100:
+        return sanitized
+    return gt / "caldera-report.local.json"
+
+
+def _read_key(report_path):
+    """-> (steps [(pid, first_time, last_time)], agent_pids). first/last = earliest/latest of
+    delegated, agent_reported_time and run (the process starts somewhere in that span)."""
+    report = json.loads(report_path.read_text(encoding="utf-8-sig"))
     steps, agent_pids = [], set()
     for agent in (report.get("steps") or {}).values():
         for st in (agent or {}).get("steps") or []:
@@ -147,32 +202,33 @@ def test_no_caldera_attack_process_is_flagged_noise():
     steps, agent_pids = _read_key()
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 
-    by_inst = {}
+    by_pid = {}
     for e in normalized:
         inst = getattr(e, "_instance", None)
         if inst is not None:
-            by_inst.setdefault(inst, []).append(e)
+            by_pid.setdefault(inst[1], {}).setdefault(inst, []).append(e)
 
-    checked, wrongly_flagged = 0, []
-    for pid, t in steps:
-        for inst, evs in by_inst.items():
-            if inst[1] != pid or (t is not None and not (t - 10 <= inst[2] <= t + 90)):
+    checked, wrongly_flagged = 0, set()
+    for pid, t0, t1 in steps:
+        for inst, evs in by_pid.get(pid, {}).items():
+            if t0 is not None and not (t0 - 10 <= inst[2] <= t1 + 90):
                 continue
             parents = {e._parent_instance[1] for e in evs if getattr(e, "_parent_instance", None)}
             if not (parents & agent_pids):
                 continue        # a different process that merely reuses this pid
             checked += 1
-            wrongly_flagged += [e.event_id for e in evs if e.is_noise]
+            wrongly_flagged.update(e.event_id for e in evs if e.is_noise)
     assert checked > 0, "no CALDERA attack process could be tied to the agent"
-    assert wrongly_flagged == [], f"{len(wrongly_flagged)} attack events flagged as noise"
+    assert not wrongly_flagged, f"{len(wrongly_flagged)} attack events flagged as noise"
 
 
-@pytest.mark.skipif(not SMOKE01.exists(), reason="real APT29 fixture not present")
-def test_real_run_produces_groups_and_flags_ghosts_noise():
-    raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+@pytest.mark.parametrize("run_dir", RUNS, ids=[r.name for r in RUNS])
+def test_real_run_produces_groups_and_flags_noise(run_dir):
+    events_file = run_dir / "sanitized" / "events.jsonl"
+    raw = load_jsonl(events_file)
     normalized, groups = run_pipeline(raw)
     assert len({e.event_id for e in normalized}) == len(normalized)
-    assert any((e.noise_reason or "").startswith("ghosts") for e in normalized)
+    assert any(e.is_noise for e in normalized), "no event was flagged as noise"
     assert len(groups) > 1
     grouped = sum(len(g.event_ids) for g in groups)
     assert grouped == sum(1 for e in normalized if not e.is_noise and e.ts)
