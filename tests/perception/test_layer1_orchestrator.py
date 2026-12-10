@@ -103,6 +103,35 @@ def test_full_offline_orchestrator(tmp_path):
     assert result["nona_collection"]["routing_decision"] == result["route_to"]
 
 
+def test_sqlite_stage_a_includes_end_boundary_with_timestamp_variants(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+    with sqlite3.connect(db) as connection:
+        payload = connection.execute(
+            "SELECT payload FROM raw_events WHERE event_id='canonical-1'"
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO raw_events VALUES (?, ?, ?, ?, ?)",
+            ("boundary-end", "wazuh", "host-a", "2026-01-01T10:10:00Z", payload),
+        )
+    policy_contents = json.loads(policy.read_text(encoding="utf-8"))
+    policy_contents["database_sha256"] = file_sha256(db)
+    policy.write_text(json.dumps(policy_contents), encoding="utf-8")
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        missing_evidence=[],
+        chroma_path=str(tmp_path / "chroma"),
+        max_iterations=1,
+    ).run()
+    assert result["stage_a"]["raw_load_stats"]["accepted_event_count"] == 2
+    assert result["stage_a"]["ingest_stats"]["group_count"] > 0
+
+
 def test_cli_serializes_complete_datetime_output(tmp_path, monkeypatch):
     db, manifest, policy = write_run_files(tmp_path)
     output_path = tmp_path / "result.json"
@@ -437,7 +466,8 @@ def test_raw_loader_rejects_invalid_canonical_timestamp(tmp_path):
     )
 
     assert events == []
-    assert stats["scoped_row_count"] == 1
+    assert stats["candidate_row_count"] == 1
+    assert stats["scoped_row_count"] == 0
     assert stats["invalid_canonical_timestamp_count"] == 1
 
 

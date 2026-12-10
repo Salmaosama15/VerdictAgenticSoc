@@ -140,35 +140,41 @@ def _load_raw_events(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rows = []
     stats = {
+        "candidate_row_count": 0,
         "scoped_row_count": 0,
         "invalid_canonical_timestamp_count": 0,
         "invalid_payload_json_count": 0,
         "non_object_payload_count": 0,
         "accepted_event_count": 0,
     }
+    if not hosts:
+        return rows, stats
+    scope_start = parse_timestamp(start)
+    scope_end = parse_timestamp(end)
     connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA query_only=ON")
         placeholders = ",".join("?" for _ in hosts)
-        if not placeholders:
-            return []
         records = connection.execute(
             "SELECT event_id,source,host,timestamp,payload "
             "FROM raw_events "
             "WHERE source=? AND host IN (" + placeholders + ") "
-            "AND timestamp>=? AND timestamp<=? "
-            "ORDER BY timestamp,event_id",
-            ("wazuh", *sorted(hosts), start, end),
+            "ORDER BY event_id",
+            ("wazuh", *sorted(hosts)),
         )
         for record in records:
             event = dict(record)
-            stats["scoped_row_count"] += 1
+            stats["candidate_row_count"] += 1
             try:
-                event["timestamp"] = parse_timestamp(event["timestamp"]).isoformat()
+                event_time = parse_timestamp(event["timestamp"])
             except (TypeError, ValueError):
                 stats["invalid_canonical_timestamp_count"] += 1
                 continue
+            if not scope_start <= event_time <= scope_end:
+                continue
+            stats["scoped_row_count"] += 1
+            event["timestamp"] = event_time.isoformat()
             try:
                 payload = (
                     json.loads(event["payload"], parse_constant=_reject_json_constant)
@@ -192,13 +198,14 @@ def _load_raw_events(
                     agent=agent,
                     payload=payload,
                 )
-                rows.append(event)
+                rows.append((event_time, event))
                 stats["accepted_event_count"] += 1
             else:
                 stats["non_object_payload_count"] += 1
     finally:
         connection.close()
-    return rows, stats
+    rows.sort(key=lambda item: (item[0], str(item[1].get("event_id") or "")))
+    return [event for _, event in rows], stats
 
 
 def _build_semantic_reassessor(client: Any, collector: EvidenceCollector):
