@@ -187,6 +187,18 @@ def main():
     print(f"Total flagged by lineage rule (incl. descendants): "
           f"{sum(1 for e in noise_events if (e.noise_reason or '').startswith('benign-automation'))}")
 
+    unflagged = [e for e in ghosts_events if not e.is_noise]
+    if unflagged:
+        print(blue("\nMarker events that were NOT flagged (and why):"))
+        for e in unflagged[:12]:
+            why = ", ".join(getattr(e, "_protected_reasons", [])) or "no rule matched (no protection)"
+            print(f"  {e.event_kind:<18} {(e.process_name or '-').replace(chr(92), '/').split('/')[-1]:<28} "
+                  f"protected: {why}")
+            if (e.command_line or "") and any(m in (e.command_line or "").lower() for m in GHOSTS_MARKERS) \
+                    and not any(m in (e.process_name or "").lower() or m in (e.parent_process_name or "").lower()
+                                for m in GHOSTS_MARKERS):
+                print("     (only the command line mentions the name; rules never match command lines on purpose)")
+
     # --- Grouping -------------------------------------------------------------
     groups_time = group_events(normalized, noise_events, mode="time")
     groups = group_events(normalized, noise_events, mode="entity")
