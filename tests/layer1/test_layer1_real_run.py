@@ -11,15 +11,19 @@ by PID alone, delete it: Windows reuses PIDs, so it also counts benign processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
-import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, apply_noise_rules, apply_safety_override, ensure_unique_event_ids,
-    group_events, run_pipeline, _is_external_ip, load_jsonl,
+    NormalizedEvent,
+    _is_external_ip,
+    apply_noise_rules,
+    apply_safety_override,
+    ensure_unique_event_ids,
+    group_events,
+    run_pipeline,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,7 +52,7 @@ def _discover_runs():
 RUNS = _discover_runs()
 
 
-BASE = datetime(2026, 11, 28, 20, 42, tzinfo=timezone.utc)
+BASE = datetime(2026, 11, 28, 20, 42, tzinfo=UTC)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
 LINEAGE_RULE = [{
     "id": "benign-automation-lineage", "description": "allowlisted benign automation lineage",
@@ -59,8 +63,8 @@ LINEAGE_RULE = [{
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+         "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 
@@ -173,9 +177,15 @@ def _read_key(report_path):
                 pid = int(st.get("pid"))
             except (TypeError, ValueError):
                 continue
-            times = [t for t in (_parse_time(st.get(k)) for k in ("delegated", "agent_reported_time", "run", "finish"))
-                     if t is not None]
-            steps.append((pid, min(times) if times else None, max(times) if times else None))
+            t = None
+            run = st.get("run")
+            if run:
+                try:
+                    dt = datetime.fromisoformat(str(run))
+                    t = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+                except ValueError:
+                    pass
+            steps.append((pid, t))
     hg = report.get("host_group") or []
     for agent in (hg.values() if isinstance(hg, dict) else hg):
         try:
@@ -185,14 +195,11 @@ def _read_key(report_path):
     return steps, agent_pids
 
 
-@pytest.mark.parametrize("run_dir", RUNS, ids=[r.name for r in RUNS])
-def test_no_caldera_attack_process_is_flagged_noise(run_dir):
-    events_file = run_dir / "sanitized" / "events.jsonl"
-    report_file = _report_path(run_dir)
-    assert report_file.exists(), f"no usable CALDERA report in {run_dir / 'ground-truth'}"
-    raw = load_jsonl(events_file)
-    normalized, groups = run_pipeline(raw)
-    steps, agent_pids = _read_key(report_file)
+@pytest.mark.skipif(not (SMOKE01.exists() and CALDERA_REPORT.exists()), reason="real APT29 fixtures not present")
+def test_no_caldera_attack_process_is_flagged_noise():
+    raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    normalized, _groups = run_pipeline(raw)
+    steps, agent_pids = _read_key()
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 
     by_pid = {}

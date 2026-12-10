@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from verdict.perception.apt_profiler import build_profile
+from verdict.perception.router import (
+    decide_route,
+    load_prior_confirmed_techniques,
+    submit_feedback,
+    validate_clarity_threshold,
+)
+from verdict.perception.schemas import (
+    AuditEntry,
+    CandidateControl,
+    EvidenceFetcher,
+    FeedbackRecord,
+    PerceptionOutput,
+    SharedStoreUpdater,
+    extract_event_id,
+    utc_now_iso,
+)
+from verdict.perception.sufficiency import evaluate_sufficiency, normalize_gaps
+
+
+@dataclass
+class EnrichedIncidentInput:
+    """Normalized input expected by Layer 1's completion pipeline."""
+
+    incident_id: str
+    hosts: list[str]
+    summary: str
+    events: list[dict[str, Any]]
+    ttp_hints: list[dict[str, Any] | str] = field(default_factory=list)
+    missing_evidence: list[str] = field(default_factory=list)
+    candidate_controls: list[CandidateControl] = field(default_factory=list)
+    context_refs: list[str] = field(default_factory=list)
+
+
+def _clean_str_list(values: Any) -> list[str]:
+    """Strip, drop non-strings/blank entries, and dedupe (order preserved) AFTER stripping."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+    return cleaned
+
+
+def _valid_controls(items: Any) -> tuple[list[CandidateControl], int]:
+    """Keep only real CandidateControl objects; return (valid, number_dropped)."""
+    items = list(items or [])
+    valid = [c for c in items if isinstance(c, CandidateControl)]
+    return valid, len(items) - len(valid)
+
+
+class PerceptionPipeline:
+    """
+    Orchestrates the final stages of Layer 1 (Perception):
+    1. Bounded evidence-sufficiency loop (fetching missing evidence up to max_iterations).
+    2. APT behavioral profiling (chronological timeline + event-grounded TTP matches).
+    3. Control-clarity routing ('layer_3' if clear, 'layer_2' if unclear).
+    4. Audit trail recording and Shared store feedback persistence + retrieval.
+
+    Fetcher gap protocol (checked in this order): `remaining_missing_evidence` (authoritative list),
+    `resolved_gaps` (names to remove), `resolved: True` (clear all). New events alone never close a gap.
+    """
+
+    def __init__(
+        self,
+        max_iterations: int = 3,
+        evidence_fetcher: EvidenceFetcher | None = None,
+        shared_store: SharedStoreUpdater | None = None,
+        min_clarity_confidence: float = 0.7,
+        require_all_controls_clear: bool = False,
+        strict_technique_grounding: bool = False,
+        generate_candidate_controls: bool = False,
+    ) -> None:
+        if max_iterations < 0:
+            raise ValueError(f"max_iterations must be >= 0, got {max_iterations}")
+        validate_clarity_threshold(min_clarity_confidence)
+
+        self.max_iterations = max_iterations
+        self.evidence_fetcher = evidence_fetcher
+        self.shared_store = shared_store
+        self.min_clarity_confidence = float(min_clarity_confidence)
+        self.require_all_controls_clear = require_all_controls_clear
+        self.strict_technique_grounding = strict_technique_grounding
+        self.generate_candidate_controls = generate_candidate_controls
+        self.recorded_feedback: list[FeedbackRecord] = []
+
+    def run(self, incident: EnrichedIncidentInput) -> PerceptionOutput:
+        working_controls, invalid_initial_controls = _valid_controls(incident.candidate_controls)
+
+        audit: list[AuditEntry] = [
+            AuditEntry(
+                step="perception_start",
+                detail=f"Starting Layer 1 completion for incident {incident.incident_id}",
+                metadata={
+                    "hosts": list(incident.hosts) if isinstance(incident.hosts, list) else [],
+                    "initial_event_count": len(incident.events),
+                    "max_iterations": self.max_iterations,
+                    "invalid_controls_dropped": invalid_initial_controls,
+                },
+            )
+        ]
+
+        def _on_prior_error(exc: Exception) -> None:
+            audit.append(
+                AuditEntry(
+                    step="prior_techniques_unavailable",
+                    detail="Shared store reader failed; continuing without stored prior techniques",
+                    metadata={"error": repr(exc)},
+                )
+            )
+
+        prior_techniques = load_prior_confirmed_techniques(
+            shared_store=self.shared_store,
+            fallback_feedback=self.recorded_feedback,
+            incident_id=incident.incident_id,
+            on_error=_on_prior_error,
+        )
+
+        working_events = list(incident.events)
+        working_hosts = _clean_str_list(incident.hosts) or ["unknown-host"]
+        working_gaps = normalize_gaps(incident.missing_evidence)
+        working_hints: list[dict[str, Any] | str] = list(incident.ttp_hints)
+        working_refs = _clean_str_list(incident.context_refs)
+
+        iterations_used = 0
+        stalled = False
+
+        while True:
+            decision = evaluate_sufficiency(
+                missing_evidence=working_gaps,
+                iterations_used=iterations_used,
+                max_iterations=self.max_iterations,
+                stalled_no_new_evidence=stalled,
+            )
+            audit.append(
+                AuditEntry(
+                    step="sufficiency_check",
+                    detail=(
+                        f"Iteration {iterations_used}/{self.max_iterations}: "
+                        f"sufficient={decision.evidence_sufficient}, "
+                        f"continue={decision.should_continue_loop}, "
+                        f"gaps={len(decision.remaining_gaps)}"
+                    ),
+                    metadata={
+                        "iterations_used": iterations_used,
+                        "remaining_gaps": list(decision.remaining_gaps),
+                        "declared_uncertainties": list(decision.declared_uncertainties),
+                    },
+                )
+            )
+
+            if not decision.should_continue_loop:
+                final_sufficiency = decision
+                break
+
+            if self.evidence_fetcher is None:
+                stalled = True
+                audit.append(
+                    AuditEntry(
+                        step="evidence_fetch_skipped",
+                        detail="No evidence_fetcher configured; cannot gather remaining missing evidence",
+                        metadata={"remaining_gaps": list(working_gaps)},
+                    )
+                )
+                continue
+
+            iterations_used += 1
+            # Pass copies so a fetcher cannot mutate internal pipeline state.
+            try:
+                fetched = self.evidence_fetcher.fetch_missing_evidence(
+                    incident_id=incident.incident_id,
+                    hosts=list(working_hosts),
+                    missing_evidence=list(working_gaps),
+                    iteration=iterations_used,
+                ) or {}
+            except Exception as exc:  # noqa: BLE001 - evidence retrieval is an external boundary
+                error_type = type(exc).__name__
+                final_sufficiency = evaluate_sufficiency(
+                    missing_evidence=working_gaps,
+                    iterations_used=iterations_used,
+                    max_iterations=self.max_iterations,
+                    stalled_no_new_evidence=True,
+                )
+                audit.append(
+                    AuditEntry(
+                        step="evidence_fetch_error",
+                        detail="Adaptive evidence collection failed; remaining gaps stay unresolved",
+                        metadata={
+                            "iteration": iterations_used,
+                            "error_type": error_type,
+                            "remaining_gaps": list(working_gaps),
+                        },
+                    )
+                )
+                audit.append(
+                    AuditEntry(
+                        step="sufficiency_check",
+                        detail="Evidence collection failed; unresolved gaps declared uncertain",
+                        metadata={
+                            "iterations_used": iterations_used,
+                            "remaining_gaps": list(working_gaps),
+                            "declared_uncertainties": final_sufficiency.declared_uncertainties,
+                        },
+                    )
+                )
+                break
+
+            existing_ids = {
+                eid
+                for ev in working_events
+                if (eid := extract_event_id(ev)) is not None
+            }
+            added_count = 0
+            for ev in fetched.get("new_events") or []:
+                eid = extract_event_id(ev)
+                if eid is not None and eid not in existing_ids:
+                    working_events.append(ev)
+                    existing_ids.add(eid)
+                    added_count += 1
+
+            for host in _clean_str_list(fetched.get("pivoted_hosts")):
+                if host not in working_hosts:
+                    working_hosts.append(host)
+
+            working_hints.extend(fetched.get("ttp_hints") or [])
+
+            for ref in _clean_str_list(fetched.get("context_refs")):
+                if ref not in working_refs:
+                    working_refs.append(ref)
+
+            invalid_controls = 0
+            if isinstance(fetched.get("candidate_controls"), list):
+                working_controls, invalid_controls = _valid_controls(fetched["candidate_controls"])
+
+            # Gaps change only when the fetcher says so (never implicitly from new events).
+            if "remaining_missing_evidence" in fetched:
+                working_gaps = normalize_gaps(fetched["remaining_missing_evidence"])
+            elif isinstance(fetched.get("resolved_gaps"), list):
+                resolved_set = {
+                    g.strip().lower()
+                    for g in fetched["resolved_gaps"]
+                    if isinstance(g, str) and g.strip()
+                }
+                working_gaps = [g for g in working_gaps if g.lower() not in resolved_set]
+            elif fetched.get("resolved") is True:
+                working_gaps = []
+
+            stalled = added_count == 0 and not fetched.get("resolved", False)
+
+            audit.append(
+                AuditEntry(
+                    step="adaptive_evidence_fetched",
+                    detail=f"Fetched {added_count} new event(s) during iteration {iterations_used}",
+                    metadata={
+                        "iteration": iterations_used,
+                        "added_events": added_count,
+                        "hosts": list(working_hosts),
+                        "remaining_gaps": list(working_gaps),
+                        "stalled": stalled,
+                        "invalid_controls_dropped": invalid_controls,
+                    },
+                )
+            )
+
+            # Stop immediately on stall when gaps remain so iterations_used stays at the stall count.
+            if stalled and working_gaps:
+                final_sufficiency = evaluate_sufficiency(
+                    missing_evidence=working_gaps,
+                    iterations_used=iterations_used,
+                    max_iterations=self.max_iterations,
+                    stalled_no_new_evidence=True,
+                )
+                audit.append(
+                    AuditEntry(
+                        step="sufficiency_check",
+                        detail=(
+                            f"Iteration {iterations_used}/{self.max_iterations}: "
+                            f"sufficient={final_sufficiency.evidence_sufficient}, "
+                            f"continue={final_sufficiency.should_continue_loop}, "
+                            f"gaps={len(final_sufficiency.remaining_gaps)}"
+                        ),
+                        metadata={
+                            "iterations_used": iterations_used,
+                            "remaining_gaps": list(final_sufficiency.remaining_gaps),
+                            "declared_uncertainties": list(final_sufficiency.declared_uncertainties),
+                        },
+                    )
+                )
+                break
+
+        profile = build_profile(
+            events=working_events,
+            ttp_hints=working_hints,
+            default_host=working_hosts[0],
+            strict_technique_grounding=self.strict_technique_grounding,
+        )
+        audit.append(
+            AuditEntry(
+                step="apt_profiling_complete",
+                detail=(
+                    f"Built timeline with {len(profile.timeline)} entry(ies) and "
+                    f"{len(profile.ttp_matches)} grounded TTP match(es)"
+                ),
+                metadata={
+                    "timeline_count": len(profile.timeline),
+                    "ttp_count": len(profile.ttp_matches),
+                    "dropped_ungrounded_ttps": profile.dropped_ungrounded_ttp_count,
+                    "dropped_ungrounded_events": profile.dropped_ungrounded_event_count,
+                    "duplicate_events": profile.duplicate_event_count,
+                },
+            )
+        )
+
+        if self.generate_candidate_controls and not working_controls:
+            from verdict.perception.control_mapper import map_candidate_controls
+
+            working_controls = map_candidate_controls(
+                profile.ttp_matches,
+                working_hosts,
+                evidence_sufficient=final_sufficiency.evidence_sufficient,
+            )
+            audit.append(
+                AuditEntry(
+                    step="candidate_controls_generated",
+                    detail=f"Mapped {len(working_controls)} grounded candidate control(s)",
+                    metadata={"candidate_control_count": len(working_controls)},
+                )
+            )
+
+        controls_clear, route_to = decide_route(
+            candidate_controls=working_controls,
+            evidence_sufficient=final_sufficiency.evidence_sufficient,
+            min_clarity_confidence=self.min_clarity_confidence,
+            require_all_controls_clear=self.require_all_controls_clear,
+        )
+        audit.append(
+            AuditEntry(
+                step="routing_decision",
+                detail=f"Routed incident {incident.incident_id} to {route_to} (controls_clear={controls_clear})",
+                metadata={
+                    "controls_clear": controls_clear,
+                    "route_to": route_to,
+                    "candidate_control_count": len(working_controls),
+                },
+            )
+        )
+
+        serialized_audit = [
+            {
+                "timestamp": entry.timestamp or utc_now_iso(),
+                "step": entry.step,
+                "detail": entry.detail,
+                "metadata": entry.metadata,
+            }
+            for entry in audit
+        ]
+
+        return PerceptionOutput(
+            incident_id=incident.incident_id,
+            hosts=working_hosts,
+            summary=incident.summary,
+            timeline=profile.timeline,
+            ttp_matches=profile.ttp_matches,
+            evidence_sufficient=final_sufficiency.evidence_sufficient,
+            iterations_used=final_sufficiency.iterations_used,
+            max_iterations=final_sufficiency.max_iterations,
+            declared_uncertainties=final_sufficiency.declared_uncertainties,
+            candidate_controls=working_controls,
+            controls_clear=controls_clear,
+            route_to=route_to,
+            audit_trail=serialized_audit,
+            context_refs=working_refs,
+            prior_confirmed_techniques=prior_techniques,
+        )
+
+    def apply_feedback(self, feedback: FeedbackRecord) -> FeedbackRecord:
+        """Persist analyst or verification feedback into the Shared store, then the local log."""
+        return submit_feedback(
+            feedback=feedback,
+            shared_store=self.shared_store,
+            feedback_log=self.recorded_feedback,
+        )
