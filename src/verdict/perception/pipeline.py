@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -56,6 +57,48 @@ def _valid_controls(items: Any) -> tuple[list[CandidateControl], int]:
     items = list(items or [])
     valid = [c for c in items if isinstance(c, CandidateControl)]
     return valid, len(items) - len(valid)
+
+
+def _validate_fetch_result(
+    raw_result: object,
+) -> tuple[dict[str, object], dict[str, int]]:
+    """Keep only recognized fields and correctly typed fetcher values."""
+    if not isinstance(raw_result, Mapping):
+        raise TypeError("Evidence fetcher must return a mapping")
+
+    validators = {
+        "new_events": lambda value: isinstance(value, Mapping)
+        and all(isinstance(key, str) for key in value),
+        "pivoted_hosts": lambda value: isinstance(value, str),
+        "ttp_hints": lambda value: isinstance(value, (str, dict)),
+        "context_refs": lambda value: isinstance(value, str),
+        "candidate_controls": lambda value: isinstance(value, CandidateControl),
+        "remaining_missing_evidence": lambda value: isinstance(value, str),
+        "resolved_gaps": lambda value: isinstance(value, str),
+    }
+    validated: dict[str, object] = {}
+    rejected: dict[str, int] = {}
+    for field_name, validate_item in validators.items():
+        if field_name not in raw_result:
+            continue
+        raw_value = raw_result[field_name]
+        if not isinstance(raw_value, list):
+            rejected[field_name] = 1
+            continue
+        accepted: list[object] = []
+        for item in raw_value:
+            if validate_item(item):
+                accepted.append(dict(item) if field_name == "new_events" else item)
+            else:
+                rejected[field_name] = rejected.get(field_name, 0) + 1
+        validated[field_name] = accepted
+
+    if "resolved" in raw_result:
+        if type(raw_result["resolved"]) is bool:
+            validated["resolved"] = raw_result["resolved"]
+        else:
+            rejected["resolved"] = 1
+    return validated, rejected
 
 
 def _hint_technique_ids(hints: list[dict[str, Any] | str]) -> set[str]:
@@ -300,12 +343,13 @@ class PerceptionPipeline:
             iterations_used += 1
             # Pass copies so a fetcher cannot mutate internal pipeline state.
             try:
-                fetched = self.evidence_fetcher.fetch_missing_evidence(
+                raw_fetched = self.evidence_fetcher.fetch_missing_evidence(
                     incident_id=incident.incident_id,
                     hosts=list(working_hosts),
                     missing_evidence=list(working_gaps),
                     iteration=iterations_used,
-                ) or {}
+                )
+                fetched, rejected_fields = _validate_fetch_result(raw_fetched)
             except Exception as exc:  # noqa: BLE001 - evidence retrieval is an external boundary
                 error_details = exception_audit(exc)
                 final_sufficiency = evaluate_sufficiency(
@@ -337,6 +381,15 @@ class PerceptionPipeline:
                     )
                 )
                 break
+
+            if rejected_fields:
+                audit.append(
+                    AuditEntry(
+                        step="fetch_result_validation",
+                        detail="Invalid evidence fetcher fields were dropped",
+                        metadata={"rejected_fields": rejected_fields},
+                    )
+                )
 
             existing_ids = {
                 eid

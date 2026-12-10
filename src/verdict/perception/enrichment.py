@@ -1,6 +1,14 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    ValidationError,
+    field_validator,
+)
 
 from verdict.common.llm_client import LLMClient
 from verdict.common.schemas import Event, Incident
@@ -12,7 +20,48 @@ from verdict.perception.schemas import parse_timestamp
 class TTPHint(BaseModel):
     technique_id: str
     justification: str = ""
-    evidence_event_ids: list[str] = []
+    evidence_event_ids: list[str] = Field(default_factory=list)
+
+
+class StageBHint(BaseModel):
+    """Validated, untrusted technique proposal returned by Stage B."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    technique_id: StrictStr
+    justification: StrictStr = ""
+    evidence_event_ids: list[StrictStr] = Field(default_factory=list)
+
+
+class StageBResponse(BaseModel):
+    """Validated shape of the external enrichment response."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    summary: StrictStr = ""
+    attack_stage: StrictStr = "unknown"
+    likely_benign: StrictBool = False
+    confidence: float = Field(0.0, ge=0.0, le=1.0)
+    ttp_hints: list[StageBHint] = Field(default_factory=list)
+    missing_evidence: list[StrictStr]
+
+    @field_validator("missing_evidence")
+    @classmethod
+    def validate_gaps(cls, gaps: list[str]) -> list[str]:
+        validated: list[str] = []
+        for raw_gap in gaps:
+            gap = raw_gap.strip()
+            if not gap:
+                raise ValueError("Stage B missing_evidence entries must be non-empty strings")
+            if len(gap) > 1024:
+                raise ValueError("Stage B missing_evidence entry exceeds 1024 characters")
+            if gap not in validated:
+                validated.append(gap)
+        return validated
+
+
+class EnrichmentValidationError(ValueError):
+    """Raised when an LLM enrichment response does not match the Stage B schema."""
 
 
 class ExplainedIncident(BaseModel):
@@ -21,35 +70,26 @@ class ExplainedIncident(BaseModel):
     attack_stage: str = "unknown"
     likely_benign: bool = False
     confidence: float = Field(0.0, ge=0, le=1)
-    ttp_hints: list[TTPHint] = []  # hints only; the profiler re-verifies them
+    ttp_hints: list[TTPHint] = Field(default_factory=list)  # profiler re-verifies each hint
     missing_evidence: list[str]  # input for adaptive evidence collection
-    context_refs: list[str] = []  # e.g. MITRE:T1059.001, LAB:lab.md:3, FB:INC-7
-    validation_notes: list[str] = []  # what we dropped as ungrounded
+    context_refs: list[str] = Field(default_factory=list)
+    validation_notes: list[str] = Field(default_factory=list)
 
 
 class _MissingEvidenceType(TypeError, ValueError):
     """Compatibility exception for malformed missing-evidence types."""
 
 
-def validate_missing_evidence_response(out: Any) -> list[str]:
+def validate_missing_evidence_response(out: object) -> list[str]:
     """Require an explicit, well-formed missing-evidence list from Stage B."""
     if not isinstance(out, dict):
         raise _MissingEvidenceType("Stage B response must be a JSON object")
     if "missing_evidence" not in out:
         raise ValueError("Stage B response is missing required missing_evidence")
-    gaps = out["missing_evidence"]
-    if not isinstance(gaps, list):
-        raise _MissingEvidenceType("Stage B missing_evidence must be a list")
-    validated = []
-    for gap in gaps:
-        if not isinstance(gap, str) or not gap.strip():
-            raise ValueError("Stage B missing_evidence entries must be non-empty strings")
-        gap = gap.strip()
-        if len(gap) > 1024:
-            raise ValueError("Stage B missing_evidence entry exceeds 1024 characters")
-        if gap not in validated:
-            validated.append(gap)
-    return validated
+    try:
+        return StageBResponse.model_validate(out).missing_evidence
+    except ValidationError as exc:
+        raise _MissingEvidenceType("Invalid Stage B missing_evidence response") from exc
 
 
 SYSTEM = """You are a SOC analyst assistant. Explain one grouped security incident using ONLY the events and context provided.
@@ -141,16 +181,33 @@ class Enricher:
             f"[{eid}] {e.ts.isoformat()} {event_text(e)}" for eid, e in ids.items()
         )
         ctx_txt = "\n\n".join(f"<{cid}>\n{txt[:900]}" for cid, txt in ctx.items())
-        out = llm.chat_json(
-            SYSTEM,
-            f"INCIDENT {incident.incident_id}\n\nEVENTS:\n{events_txt}\n\nCONTEXT:\n{ctx_txt}",
+        prompt = (
+            f"INCIDENT {incident.incident_id}\n\nEVENTS:\n{events_txt}"
+            f"\n\nCONTEXT:\n{ctx_txt}"
         )
-        validated_gaps = validate_missing_evidence_response(out)
-
+        response: StageBResponse | None = None
+        last_validation_error: ValidationError | None = None
+        for attempt in range(2):
+            out = llm.chat_json(SYSTEM, prompt)
+            try:
+                response = StageBResponse.model_validate(out)
+                break
+            except ValidationError as exc:
+                last_validation_error = exc
+                if attempt == 0:
+                    prompt += (
+                        "\n\nYour previous JSON did not match the required response schema. "
+                        "Return one corrected JSON object with string summary, boolean "
+                        "likely_benign, list ttp_hints, and list-of-string missing_evidence."
+                    )
+        if response is None:
+            raise EnrichmentValidationError(
+                "Stage B response failed schema validation after retry"
+            ) from last_validation_error
         notes, hints = [], []
-        for h in out.get("ttp_hints") or []:
-            tid = str(h.get("technique_id", ""))
-            evidence = [x for x in (h.get("evidence_event_ids") or []) if x in ids]
+        for h in response.ttp_hints:
+            tid = h.technique_id
+            evidence = [event_id for event_id in h.evidence_event_ids if event_id in ids]
             if f"MITRE:{tid}" not in ctx:
                 notes.append(f"Dropped {tid}: not in retrieved MITRE context")
             elif not evidence:
@@ -159,22 +216,18 @@ class Enricher:
                 hints.append(
                     TTPHint(
                         technique_id=tid,
-                        justification=str(h.get("justification", "")),
+                        justification=h.justification,
                         evidence_event_ids=evidence,
                     )
                 )
-        try:
-            confidence = min(max(float(out.get("confidence", 0.0)), 0.0), 1.0)
-        except (TypeError, ValueError):
-            confidence = 0.0
         return ExplainedIncident(
             incident_id=incident.incident_id,
-            summary=str(out.get("summary", "")),
-            attack_stage=str(out.get("attack_stage", "unknown")),
-            likely_benign=bool(out.get("likely_benign", False)),
-            confidence=confidence,
+            summary=response.summary,
+            attack_stage=response.attack_stage,
+            likely_benign=response.likely_benign,
+            confidence=response.confidence,
             ttp_hints=hints,
-            missing_evidence=validated_gaps,
+            missing_evidence=response.missing_evidence,
             context_refs=list(ctx),
             validation_notes=notes,
         )

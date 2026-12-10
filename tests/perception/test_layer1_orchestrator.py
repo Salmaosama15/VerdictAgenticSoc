@@ -2,6 +2,8 @@ import json
 import sqlite3
 import sys
 
+import pytest
+
 from scripts import run_layer1_pipeline
 from verdict.layer1_perception.local_gap_review import LocalFieldReviewer
 from verdict.layer1_perception.run_scope import file_sha256
@@ -277,6 +279,96 @@ def test_exception_audit_is_redacted_in_orchestrator_output(tmp_path):
     assert error_entry["metadata"]["error_type"] == "RuntimeError"
     assert "seeded-audit-secret" not in audit_json
     assert "seeded-audit-secret" not in json.dumps(result)
+
+
+def test_external_enrichment_provider_failure_falls_back_and_declares_uncertainty(tmp_path):
+    from verdict.common.llm_client import LLMProviderError
+
+    db, manifest, policy = write_run_files(tmp_path)
+
+    class BrokenProvider:
+        external = True
+
+        def chat_json(self, system, user):
+            raise LLMProviderError("Authorization: Bearer seeded-provider-secret")
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        chroma_path=str(tmp_path / "chroma"),
+        allow_external=True,
+        llm=BrokenProvider(),
+    ).run()
+    fallback = next(
+        entry for entry in result["audit_trail"]
+        if entry["step"] == "stage_b_enrichment_fallback"
+    )
+
+    assert fallback["metadata"]["status"] == "fallback"
+    assert fallback["metadata"]["error_type"] == "LLMProviderError"
+    assert "seeded-provider-secret" not in json.dumps(result)
+    assert result["stage_b_validation_notes"] == [
+        "External enrichment failed; deterministic local fallback used."
+    ]
+    assert any("Stage B enrichment was unavailable" in item
+               for item in result["declared_uncertainties"])
+
+
+def test_external_enrichment_schema_failure_falls_back(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+
+    class MalformedProvider:
+        external = True
+
+        def chat_json(self, system, user):
+            return {"summary": 42, "likely_benign": "false", "missing_evidence": []}
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        chroma_path=str(tmp_path / "chroma"),
+        allow_external=True,
+        llm=MalformedProvider(),
+    ).run()
+
+    assert result["route_to"] in {"layer_2", "layer_3"}
+    assert "Stage B enrichment was unavailable" in result["declared_uncertainties"][-1]
+    assert result["stage_b_validation_notes"]
+    assert any(entry["step"] == "stage_b_enrichment_fallback"
+               for entry in result["audit_trail"])
+
+
+def test_external_enrichment_does_not_swallow_programming_errors(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+
+    class ProgrammingBug:
+        external = True
+
+        def chat_json(self, system, user):
+            raise AttributeError("unexpected programming bug")
+
+    orchestrator = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        chroma_path=str(tmp_path / "chroma"),
+        allow_external=True,
+        llm=ProgrammingBug(),
+    )
+
+    with pytest.raises(AttributeError, match="unexpected programming bug"):
+        orchestrator.run()
 
 
 def test_adapter_does_not_ground_fetched_noise_without_explicit_opt_in():

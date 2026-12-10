@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from verdict.common.llm_client import LLMProviderError, LLMResponseError
 from verdict.common.scrub import exception_audit, redact_structure, scrub
 from verdict.common.serialization import SerializationStats, to_jsonable
 from verdict.knowledge.vector_store import VectorStore
@@ -17,11 +18,13 @@ from verdict.layer1_perception.semantic_context import aggregate_evidence
 from verdict.layer1_perception.shared_planner_client import usage_delta, usage_snapshot
 from verdict.perception.enrichment import (
     Enricher,
+    EnrichmentValidationError,
     ExplainedIncident,
     TTPHint,
     explained_to_pipeline_input,
     group_to_incident,
 )
+from verdict.perception.schemas import utc_now_iso
 
 DEFAULT_PLANNER_BUDGET = 5
 _OUTPUT_EVENT_FIELDS = (
@@ -357,10 +360,39 @@ class Layer1Orchestrator:
             self.shared_store = vector_store
 
         enricher = Enricher(store=vector_store, llm=self.llm)
+        stage_b_fallback_audit: dict[str, Any] | None = None
+        stage_b_fallback_uncertainty: str | None = None
         if self.allow_external:
             if self.llm is None:
                 raise ValueError("allow_external requires an explicitly supplied LLM client")
-            explained = enricher.enrich(incident)
+            try:
+                explained = enricher.enrich(incident)
+            except (
+                EnrichmentValidationError,
+                LLMProviderError,
+                LLMResponseError,
+            ) as exc:
+                explained = fallback_explained(
+                    selected_id,
+                    [event for event in normalized if event.event_id in set(selected.event_ids)],
+                    self.missing_evidence,
+                )
+                error_details = exception_audit(exc)
+                explained.validation_notes = [
+                    "External enrichment failed; deterministic local fallback used."
+                ]
+                stage_b_fallback_uncertainty = (
+                    "Stage B enrichment was unavailable; the result uses local fallback "
+                    "reasoning and does not include validated external enrichment."
+                )
+                stage_b_fallback_audit = {
+                    "step": "stage_b_enrichment_fallback",
+                    "detail": "External enrichment failed validation or provider communication",
+                    "metadata": {
+                        "status": "fallback",
+                        **error_details,
+                    },
+                }
         else:
             explained = fallback_explained(
                 selected_id,
@@ -425,6 +457,15 @@ class Layer1Orchestrator:
             candidate_controls=pipeline_input.candidate_controls,
             generate_candidate_controls=True,
         )
+        if stage_b_fallback_audit is not None:
+            output.audit_trail.append(
+                {"timestamp": utc_now_iso(), **stage_b_fallback_audit}
+            )
+        if (
+            stage_b_fallback_uncertainty is not None
+            and stage_b_fallback_uncertainty not in output.declared_uncertainties
+        ):
+            output.declared_uncertainties.append(stage_b_fallback_uncertainty)
 
         collection_history = fetcher.history
         accepted_expansions = sorted(set(output.hosts) - {initial_host})
@@ -450,6 +491,7 @@ class Layer1Orchestrator:
             "clarity_confidence": output.clarity_confidence,
             "context_refs": output.context_refs,
             "prior_confirmed_techniques": output.prior_confirmed_techniques,
+            "stage_b_validation_notes": explained.validation_notes,
             "audit_trail": output.audit_trail,
             "perception_output": output,
             "nona_collection": {

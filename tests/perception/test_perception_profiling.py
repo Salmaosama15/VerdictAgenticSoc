@@ -143,6 +143,44 @@ def test_pipeline_fetcher_exception_is_fail_closed() -> None:
     )
 
 
+@pytest.mark.parametrize("invalid_result", [None, "not-a-mapping"])
+def test_pipeline_non_mapping_fetch_results_fail_closed(invalid_result) -> None:
+    output = PerceptionPipeline(
+        evidence_fetcher=StubFetcher([invalid_result]),
+    ).run(make_incident([ev("initial", at(0))], gaps=["Need corroborating evidence"]))
+
+    failure = next(
+        entry for entry in output.audit_trail if entry["step"] == "evidence_fetch_error"
+    )
+    assert output.evidence_sufficient is False
+    assert failure["metadata"]["error_type"] == "TypeError"
+    assert output.declared_uncertainties
+
+
+def test_pipeline_drops_wrong_typed_fetch_fields_and_audits_counts() -> None:
+    output = PerceptionPipeline(
+        evidence_fetcher=StubFetcher(
+            [
+                {
+                    "new_events": [ev("valid", at(1)), "not-an-event"],
+                    "remaining_missing_evidence": "not-a-list",
+                }
+            ]
+        ),
+    ).run(make_incident([ev("initial", at(0))], gaps=["Need corroborating evidence"]))
+
+    validation = next(
+        entry for entry in output.audit_trail
+        if entry["step"] == "fetch_result_validation"
+    )
+    assert validation["metadata"]["rejected_fields"] == {
+        "new_events": 1,
+        "remaining_missing_evidence": 1,
+    }
+    assert [entry.event_ids[0] for entry in output.timeline] == ["initial", "valid"]
+    assert output.evidence_sufficient is False
+
+
 def endless_new_events(i: int, hosts: list[str], missing: list[str]) -> dict[str, Any]:
     """Always returns a fresh event but never resolves any gap (exercises the hard limit)."""
     return {"new_events": [ev(f"loop-{i}", at(60 * i), host=hosts[0])],
