@@ -202,6 +202,7 @@ def test_normalize_missing_fields_never_crashes():
     assert ev.event_kind == "unknown"
     assert ev.ts is None
     assert ev.host is None
+    assert ev.normalization_error == "invalid_timestamp"
 
 
 def test_normalize_timestamp_to_utc():
@@ -215,6 +216,37 @@ def test_normalize_idempotent():
     ev1 = normalize(raw)
     ev2 = normalize(raw)
     assert ev1.to_dict() == ev2.to_dict()
+
+
+def test_run_pipeline_reports_ingest_stats_and_timestamp_errors():
+    valid = sysmon_process_create()
+    valid["id"] = "valid"
+    invalid = sysmon_process_create(ts="not-a-timestamp")
+    invalid["id"] = "invalid"
+    missing = sysmon_process_create(ts=None)
+    missing["id"] = "missing"
+
+    normalized, groups, stats = run_pipeline(
+        [valid, invalid, missing],
+        include_stats=True,
+    )
+
+    assert stats.raw_event_count == 3
+    assert stats.normalized_event_count == 3
+    assert stats.normalization_error_count == 2
+    assert stats.invalid_timestamp_count == 1
+    assert stats.missing_timestamp_count == 1
+    assert stats.group_count == len(groups) == 1
+    assert {event.event_id: event.normalization_error for event in normalized} == {
+        "valid": None,
+        "invalid": "invalid_timestamp",
+        "missing": "missing_timestamp",
+    }
+    assert all(
+        event_id not in {"invalid", "missing"}
+        for group in groups
+        for event_id in group.event_ids
+    )
 
 
 # ---------------------------------------------------------------------------

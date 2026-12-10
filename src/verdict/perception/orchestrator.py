@@ -24,7 +24,7 @@ from verdict.perception.enrichment import (
     explained_to_pipeline_input,
     group_to_incident,
 )
-from verdict.perception.schemas import utc_now_iso
+from verdict.perception.schemas import parse_timestamp, utc_now_iso
 
 DEFAULT_PLANNER_BUDGET = 5
 _OUTPUT_EVENT_FIELDS = (
@@ -132,8 +132,20 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Non-standard JSON constant: {value}")
 
 
-def _load_raw_events(db: Path, hosts: frozenset[str], start: str, end: str) -> list[dict[str, Any]]:
+def _load_raw_events(
+    db: Path,
+    hosts: frozenset[str],
+    start: str,
+    end: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rows = []
+    stats = {
+        "scoped_row_count": 0,
+        "invalid_canonical_timestamp_count": 0,
+        "invalid_payload_json_count": 0,
+        "non_object_payload_count": 0,
+        "accepted_event_count": 0,
+    }
     connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
@@ -151,6 +163,12 @@ def _load_raw_events(db: Path, hosts: frozenset[str], start: str, end: str) -> l
         )
         for record in records:
             event = dict(record)
+            stats["scoped_row_count"] += 1
+            try:
+                event["timestamp"] = parse_timestamp(event["timestamp"]).isoformat()
+            except (TypeError, ValueError):
+                stats["invalid_canonical_timestamp_count"] += 1
+                continue
             try:
                 payload = (
                     json.loads(event["payload"], parse_constant=_reject_json_constant)
@@ -158,6 +176,7 @@ def _load_raw_events(db: Path, hosts: frozenset[str], start: str, end: str) -> l
                     else event["payload"]
                 )
             except ValueError:
+                stats["invalid_payload_json_count"] += 1
                 continue
             if isinstance(payload, dict):
                 event.update(payload)
@@ -174,9 +193,12 @@ def _load_raw_events(db: Path, hosts: frozenset[str], start: str, end: str) -> l
                     payload=payload,
                 )
                 rows.append(event)
+                stats["accepted_event_count"] += 1
+            else:
+                stats["non_object_payload_count"] += 1
     finally:
         connection.close()
-    return rows
+    return rows, stats
 
 
 def _build_semantic_reassessor(client: Any, collector: EvidenceCollector):
@@ -366,7 +388,12 @@ class Layer1Orchestrator:
             if callable(register_host):
                 for host in sorted(scope.hosts):
                     register_host(host)
-        raw_events = _load_raw_events(self.db, scope.hosts, scope.start, scope.end)
+        raw_events, raw_load_stats = _load_raw_events(
+            self.db,
+            scope.hosts,
+            scope.start,
+            scope.end,
+        )
         if not raw_events:
             raise ValueError("No authorized Perception telemetry in the selected run scope")
 
@@ -381,7 +408,16 @@ class Layer1Orchestrator:
             sys.modules.pop("verdict.layer1_perception.preprocessor", None)
             from verdict.layer1_perception.preprocessor import run_pipeline
 
-        normalized, groups = run_pipeline(raw_events)
+        normalized, groups, ingest_stats = run_pipeline(raw_events, include_stats=True)
+        stage_a_audit_entry = {
+            "timestamp": utc_now_iso(),
+            "step": "stage_a_ingestion",
+            "detail": "Recorded Stage A raw loading and normalization statistics",
+            "metadata": {
+                "raw_load": raw_load_stats,
+                "ingest": ingest_stats.to_dict(),
+            },
+        }
         if not groups:
             raise ValueError("Stage A produced no incident groups")
 
@@ -547,6 +583,7 @@ class Layer1Orchestrator:
             output.audit_trail.append(
                 {"timestamp": utc_now_iso(), **stage_b_fallback_audit}
             )
+        output.audit_trail.insert(0, stage_a_audit_entry)
         output.audit_trail.append(
             {
                 "timestamp": utc_now_iso(),
@@ -601,6 +638,8 @@ class Layer1Orchestrator:
                 "normalized_event_count": len(normalized),
                 "group_count": len(groups),
                 "selected_group_id": selected.group_id,
+                "raw_load_stats": raw_load_stats,
+                "ingest_stats": ingest_stats.to_dict(),
             },
             "incident_id": output.incident_id,
             "hosts": output.hosts,

@@ -95,6 +95,7 @@ class NormalizedEvent:
     mitre_ids: List[str] = field(default_factory=list)
     is_noise: bool = False
     noise_reason: Optional[str] = None
+    normalization_error: Optional[str] = None
     raw_ref: Optional[str] = None  # pointer back to the raw event (its own event_id/id)
     target_process_name: Optional[str] = None  # Sysmon 8/10: the process being accessed / injected into
 
@@ -115,6 +116,21 @@ class IncidentGroup:
     nearby_noise_event_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class IngestStats:
+    raw_event_count: int
+    normalized_event_count: int
+    normalization_error_count: int
+    missing_timestamp_count: int
+    invalid_timestamp_count: int
+    duplicate_event_id_count: int
+    noise_event_count: int
+    group_count: int
+
+    def to_dict(self) -> Dict[str, int]:
         return asdict(self)
 
 
@@ -298,16 +314,25 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
     source_type = classify_source(raw)
     event_kind = classify_event_kind(raw, source_type)
     src_map = field_map.get(source_type, {})
+    timestamp_value = _get_path(raw, common.get("timestamp", "timestamp"))
+    normalized_timestamp = _to_utc_iso(timestamp_value)
+    if timestamp_value is None:
+        normalization_error = "missing_timestamp"
+    elif normalized_timestamp is None:
+        normalization_error = "invalid_timestamp"
+    else:
+        normalization_error = None
 
     raw_id = raw.get("id") or raw.get("event_id") or _event_hash(raw)
 
     try:
         event = NormalizedEvent(
             event_id=str(raw_id),
-            ts=_to_utc_iso(_get_path(raw, common.get("timestamp", "timestamp"))),
+            ts=normalized_timestamp,
             host=_get_path(raw, common.get("host", "agent.name")),
             source_type=source_type,
             event_kind=event_kind,
+            normalization_error=normalization_error,
             process_name=_get_path(raw, src_map.get("process_name", "")) if src_map.get("process_name") else None,
             process_id=_to_int(_get_path(raw, src_map.get("process_id", ""))) if src_map.get("process_id") else None,
             parent_process_name=_get_path(raw, src_map.get("parent_process_name", "")) if src_map.get("parent_process_name") else None,
@@ -330,7 +355,7 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
         event.parent_process_name = _clean_win_text(event.parent_process_name)
         event.target_process_name = _clean_win_text(event.target_process_name)
         event.command_line = _clean_win_text(event.command_line)
-    except Exception:
+    except Exception as exc:
         logger.exception("normalize() failed on raw event, returning minimal event")
         event = NormalizedEvent(
             event_id=str(raw_id),
@@ -338,6 +363,7 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
             host=None,
             source_type=source_type,
             event_kind="unknown",
+            normalization_error=f"normalization_failed:{type(exc).__name__}",
             raw_ref=str(raw_id),
         )
     return event
@@ -835,15 +861,40 @@ def group_events(
 
 def run_pipeline(
     raw_events: List[Dict[str, Any]],
-) -> Tuple[List[NormalizedEvent], List[IncidentGroup]]:
+    *,
+    include_stats: bool = False,
+) -> (
+    Tuple[List[NormalizedEvent], List[IncidentGroup]]
+    | Tuple[List[NormalizedEvent], List[IncidentGroup], IngestStats]
+):
+    if type(include_stats) is not bool:
+        raise TypeError("include_stats must be a bool")
     field_map = load_field_map()
     rules = load_noise_rules()
 
     normalized = [normalize(r, field_map) for r in raw_events]
-    ensure_unique_event_ids(normalized)
+    duplicate_event_id_count = ensure_unique_event_ids(normalized)
     apply_safety_override(normalized)
     apply_noise_rules(normalized, rules)
 
     noise_events = [e for e in normalized if e.is_noise]
     groups = group_events(normalized, noise_events, mode="entity")
+    if include_stats:
+        stats = IngestStats(
+            raw_event_count=len(raw_events),
+            normalized_event_count=len(normalized),
+            normalization_error_count=sum(
+                event.normalization_error is not None for event in normalized
+            ),
+            missing_timestamp_count=sum(
+                event.normalization_error == "missing_timestamp" for event in normalized
+            ),
+            invalid_timestamp_count=sum(
+                event.normalization_error == "invalid_timestamp" for event in normalized
+            ),
+            duplicate_event_id_count=duplicate_event_id_count,
+            noise_event_count=len(noise_events),
+            group_count=len(groups),
+        )
+        return normalized, groups, stats
     return normalized, groups

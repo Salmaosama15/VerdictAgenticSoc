@@ -90,6 +90,9 @@ def test_full_offline_orchestrator(tmp_path):
     assert result["run_id"] == "synthetic-run"
     assert result["incident_id"]
     assert result["stage_a"]["normalized_event_count"] == 1
+    assert result["stage_a"]["raw_load_stats"]["accepted_event_count"] == 1
+    assert result["stage_a"]["ingest_stats"]["normalization_error_count"] == 0
+    assert any(entry["step"] == "stage_a_ingestion" for entry in result["audit_trail"])
     assert result["iterations_used"] <= 1
     assert result["evidence_sufficient"] is True
     assert result["route_to"] in {"layer_2", "layer_3"}
@@ -408,9 +411,28 @@ def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
             ('{"value": NaN}', "canonical-1"),
         )
 
-    assert orchestrator_module._load_raw_events(
+    events, stats = orchestrator_module._load_raw_events(
         db, frozenset({"host-a"}), START, END
-    ) == []
+    )
+    assert events == []
+    assert stats["invalid_payload_json_count"] == 1
+
+
+def test_raw_loader_rejects_invalid_canonical_timestamp(tmp_path):
+    db, _, _ = write_run_files(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE raw_events SET timestamp=? WHERE event_id=?",
+            ("2026-01-01T10:02:invalidZ", "canonical-1"),
+        )
+
+    events, stats = orchestrator_module._load_raw_events(
+        db, frozenset({"host-a"}), START, END
+    )
+
+    assert events == []
+    assert stats["scoped_row_count"] == 1
+    assert stats["invalid_canonical_timestamp_count"] == 1
 
 
 def test_output_redacts_and_minimizes_retrieved_evidence(tmp_path):
