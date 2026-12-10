@@ -168,11 +168,14 @@ class PerceptionPipeline:
         min_clarity_confidence: float = 0.7,
         require_all_controls_clear: bool = False,
         strict_technique_grounding: bool = False,
+        allow_noise_grounding: bool = False,
         generate_candidate_controls: bool = False,
     ) -> None:
         if max_iterations < 0:
             raise ValueError(f"max_iterations must be >= 0, got {max_iterations}")
         validate_clarity_threshold(min_clarity_confidence)
+        if type(allow_noise_grounding) is not bool:
+            raise TypeError("allow_noise_grounding must be a bool")
 
         self.max_iterations = max_iterations
         self.evidence_fetcher = evidence_fetcher
@@ -180,6 +183,7 @@ class PerceptionPipeline:
         self.min_clarity_confidence = float(min_clarity_confidence)
         self.require_all_controls_clear = require_all_controls_clear
         self.strict_technique_grounding = strict_technique_grounding
+        self.allow_noise_grounding = allow_noise_grounding
         self.generate_candidate_controls = generate_candidate_controls
         self.recorded_feedback: list[FeedbackRecord] = []
         self._latest_output: PerceptionOutput | None = None
@@ -443,7 +447,15 @@ class PerceptionPipeline:
             ttp_hints=working_hints,
             default_host=working_hosts[0],
             strict_technique_grounding=self.strict_technique_grounding,
+            allow_noise_grounding=self.allow_noise_grounding,
         )
+        for technique_id in profile.noise_only_techniques:
+            uncertainty = (
+                f"Technique hint {technique_id} was not used because all supporting "
+                "events were flagged as noise."
+            )
+            if uncertainty not in final_sufficiency.declared_uncertainties:
+                final_sufficiency.declared_uncertainties.append(uncertainty)
         audit.append(
             AuditEntry(
                 step="apt_profiling_complete",
@@ -457,6 +469,8 @@ class PerceptionPipeline:
                     "dropped_ungrounded_ttps": profile.dropped_ungrounded_ttp_count,
                     "dropped_ungrounded_events": profile.dropped_ungrounded_event_count,
                     "duplicate_events": profile.duplicate_event_count,
+                    "excluded_noise_support_count": profile.excluded_noise_support_count,
+                    "noise_only_techniques": profile.noise_only_techniques,
                 },
             )
         )

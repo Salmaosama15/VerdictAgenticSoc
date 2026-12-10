@@ -279,6 +279,100 @@ def test_exception_audit_is_redacted_in_orchestrator_output(tmp_path):
     assert "seeded-audit-secret" not in json.dumps(result)
 
 
+def test_adapter_does_not_ground_fetched_noise_without_explicit_opt_in():
+    from verdict.layer1_perception.perception_adapter import PerceptionFetcher, run_perception
+    from verdict.perception.schemas import PerceptionOutput
+
+    def row(event_id: str, image: str, *, noise: bool = False) -> dict[str, object]:
+        payload = {
+            "agent": {"name": "host-a"},
+            "rule": {
+                "level": 12 if noise else 3,
+                "description": "GHOSTS process" if noise else "Initial process",
+                "mitre": {"id": ["T1059"]} if noise else {"id": []},
+            },
+            "data": {
+                "win": {
+                    "system": {
+                        "providerName": "Microsoft-Windows-Sysmon",
+                        "eventID": "1",
+                    },
+                    "eventdata": {
+                        "image": image,
+                        "processId": "100",
+                        "commandLine": "process.exe",
+                    },
+                }
+            },
+        }
+        return {
+            "event_id": event_id,
+            "source": "wazuh",
+            "host": "host-a",
+            "timestamp": "2026-01-01T10:02:00.000000Z",
+            "payload": json.dumps(payload),
+        }
+
+    class FakeCollector:
+        incident_id = "noise-incident"
+
+        def __init__(self) -> None:
+            self.active_hosts = {"host-a"}
+            self.initial_evidence = {"initial": row("initial", r"C:\Windows\notepad.exe")}
+            self.retrieved_evidence = {}
+
+        def collect_raw(
+            self,
+            incident_id: str,
+            hosts: list[str],
+            missing_evidence: list[str],
+            iteration: int,
+        ) -> dict[str, object]:
+            fetched = row(
+                "fetched-noise",
+                r"C:\Program Files\selenium-manager.exe",
+                noise=True,
+            )
+            self.retrieved_evidence[fetched["event_id"]] = fetched
+            return {
+                "raw_events": [fetched],
+                "remaining_missing_evidence": [],
+                "pivoted_hosts": [],
+                "audit": [],
+                "pivot_candidates": [],
+                "refinement_reports": [],
+                "planner_usage": {},
+            }
+
+    def execute(allow_noise_grounding: bool) -> PerceptionOutput:
+        fetcher = PerceptionFetcher(FakeCollector())
+        return run_perception(
+            fetcher,
+            summary="Noise grounding test",
+            missing_evidence=["Need corroborating telemetry"],
+            ttp_hints=[
+                {
+                    "technique_id": "T1059",
+                    "supporting_event_ids": ["fetched-noise"],
+                }
+            ],
+            allow_noise_grounding=allow_noise_grounding,
+        )
+
+    default_output = execute(False)
+    assert default_output.ttp_matches == []
+    assert any("T1059" in item and "flagged as noise" in item
+               for item in default_output.declared_uncertainties)
+    noise_entry = next(
+        entry for entry in default_output.timeline
+        if entry.event_ids == ["fetched-noise"]
+    )
+    assert noise_entry.is_benign_noise is True
+
+    opted_in_output = execute(True)
+    assert opted_in_output.ttp_matches[0].supporting_event_ids == ["fetched-noise"]
+
+
 def test_offline_unsupported_gap_remains_declared(tmp_path):
     db, manifest, policy = write_run_files(tmp_path)
     gap = "Whether the observed executable is authorized"

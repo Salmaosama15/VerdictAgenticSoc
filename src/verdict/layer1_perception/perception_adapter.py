@@ -4,12 +4,19 @@ The caller supplies scoped incident seeds and the authorized collector. The coll
 use an external planner only when its explicit permission gate is enabled.
 """
 
+from collections.abc import Sequence
 from copy import deepcopy
 
 from verdict.common.scrub import exception_audit
 from verdict.layer1_perception.query_guard import QueryGuardError
 from verdict.layer1_perception.query_tools import unpack_payload
 from verdict.layer1_perception.strict_query_guard import normalize_time
+from verdict.perception.schemas import (
+    CandidateControl,
+    PerceptionOutput,
+    SharedStoreUpdater,
+    utc_now_iso,
+)
 
 
 def normalize_rows(rows):
@@ -143,12 +150,21 @@ class PerceptionFetcher:
         }
 
 
-def run_perception(fetcher, *, summary, missing_evidence, ttp_hints=(), context_refs=(),
-                   max_iterations=3, shared_store=None, candidate_controls=None,
-                   generate_candidate_controls=False):
-    """Run Carol's actual pipeline; retain NOna audit in its existing output schema."""
+def run_perception(
+    fetcher: PerceptionFetcher,
+    *,
+    summary: str,
+    missing_evidence: list[str],
+    ttp_hints: Sequence[dict[str, object] | str] = (),
+    context_refs: Sequence[str] = (),
+    max_iterations: int = 3,
+    shared_store: SharedStoreUpdater | None = None,
+    candidate_controls: list[CandidateControl] | None = None,
+    generate_candidate_controls: bool = False,
+    allow_noise_grounding: bool = False,
+) -> PerceptionOutput:
+    """Run bounded perception while keeping noise excluded from TTP support by default."""
     from verdict.perception.pipeline import EnrichedIncidentInput, PerceptionPipeline
-    from verdict.perception.schemas import utc_now_iso
 
     fetcher.initial_review = fetcher.review_local(missing_evidence)
     initial_resolved = fetcher.local_resolutions(fetcher.initial_review)
@@ -164,6 +180,7 @@ def run_perception(fetcher, *, summary, missing_evidence, ttp_hints=(), context_
     )
     output = PerceptionPipeline(max_iterations=max_iterations, evidence_fetcher=fetcher,
                                 shared_store=shared_store, strict_technique_grounding=True,
+                                allow_noise_grounding=allow_noise_grounding,
                                 generate_candidate_controls=generate_candidate_controls).run(initial)
     output.audit_trail.append({
         'timestamp': utc_now_iso(), 'step': 'nona_collection_audit',

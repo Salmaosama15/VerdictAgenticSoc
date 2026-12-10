@@ -663,10 +663,70 @@ def test_strict_grounding_requires_matching_technique_tag() -> None:
     assert only_benign.ttp_matches == [] and only_benign.dropped_ungrounded_ttp_count == 1
 
 
-def test_noise_flagged_events_can_still_ground_ttps_current_behavior() -> None:
-    """Characterization: is_benign_noise is informational only; it does not block grounding."""
-    r = build_profile([ev("n1", at(1), technique="T1059", is_noise=True)], ["T1059"])
-    assert [m.supporting_event_ids for m in r.ttp_matches] == [["n1"]]
+def test_noise_only_support_is_excluded_and_reported_by_default() -> None:
+    profile = build_profile([ev("n1", at(1), technique="T1059", is_noise=True)], ["T1059"])
+
+    assert profile.ttp_matches == []
+    assert profile.excluded_noise_support_count == 1
+    assert profile.noise_only_techniques == ["T1059"]
+    assert profile.timeline[0].is_benign_noise is True
+
+
+def test_noise_support_can_be_explicitly_enabled() -> None:
+    profile = build_profile(
+        [ev("n1", at(1), technique="T1059", is_noise=True)],
+        ["T1059"],
+        allow_noise_grounding=True,
+    )
+
+    assert [match.supporting_event_ids for match in profile.ttp_matches] == [["n1"]]
+    assert profile.excluded_noise_support_count == 0
+
+
+def test_mixed_noise_and_clean_support_keeps_only_clean_event_ids() -> None:
+    events = [
+        ev("noise", at(1), technique="T1059", is_noise=True),
+        ev("clean", at(2), technique="T1059"),
+    ]
+    profile = build_profile(
+        events,
+        [{"technique_id": "T1059", "supporting_event_ids": ["noise", "clean"]}],
+        strict_technique_grounding=True,
+    )
+
+    assert profile.ttp_matches[0].supporting_event_ids == ["clean"]
+    assert profile.excluded_noise_support_count == 1
+
+
+def test_tag_fallback_does_not_restore_noise_support() -> None:
+    events = [
+        ev("noise", at(1), technique="T1059", is_noise=True),
+        ev("clean", at(2), technique="T1059"),
+    ]
+    profile = build_profile(events, ["T1059"])
+
+    assert profile.ttp_matches[0].supporting_event_ids == ["clean"]
+    assert profile.excluded_noise_support_count == 1
+
+
+def test_noise_only_hint_adds_pipeline_uncertainty_and_audit_count() -> None:
+    output = PerceptionPipeline(strict_technique_grounding=True).run(
+        make_incident(
+            [ev("noise", at(1), technique="T1059", is_noise=True)],
+            hints=["T1059"],
+        )
+    )
+    profiling = next(
+        entry["metadata"]
+        for entry in output.audit_trail
+        if entry["step"] == "apt_profiling_complete"
+    )
+
+    assert output.ttp_matches == []
+    assert output.timeline[0].is_benign_noise is True
+    assert any("T1059" in uncertainty and "flagged as noise" in uncertainty
+               for uncertainty in output.declared_uncertainties)
+    assert profiling["excluded_noise_support_count"] == 1
 
 
 # --------------------------------------------------------------------------- #
