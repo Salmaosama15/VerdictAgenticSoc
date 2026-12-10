@@ -1,0 +1,12 @@
+fixtures/**/ground-truth/*.local.json
+fixtures/**/ground-truth/*.local.json
+
+__pycache__/
+*.pyc
+fixtures/*/ground-truth/
+fixtures/*/sanitized/
+fixtures/baseline-3vm-run/
+verdict.db
+verdict.rar
+~$*
+.vscode/

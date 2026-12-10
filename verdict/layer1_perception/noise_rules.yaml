@@ -14,6 +14,7 @@ rules:
     description: "Suricata periodic stats/health telemetry, not traffic"
     source_types: [suricata]
     match: suricata_event_type_is
+    override_soft_protection: true     # health counters carry no traffic, so being near an alert is irrelevant
     params:
       event_type: stats
 

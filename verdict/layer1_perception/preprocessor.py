@@ -83,7 +83,7 @@ class NormalizedEvent:
     event_id: str
     ts: Optional[str]              # ISO 8601 UTC, or None if unparseable
     host: Optional[str]
-    source_type: str               # wazuh_sysmon | wazuh_security | wazuh_powershell | suricata | unknown
+    source_type: str               # wazuh_sysmon | wazuh_security | wazuh_powershell | wazuh_inventory | suricata | unknown
     event_kind: str                # process_create | network_connection | process_access | image_load | file_create | registry_event | dns_query | logon | script_block | flow | dns | alert | stats | unknown (see *_EVENT_KINDS)
     process_name: Optional[str] = None
     process_id: Optional[int] = None
@@ -104,6 +104,15 @@ class NormalizedEvent:
     noise_reason: Optional[str] = None
     raw_ref: Optional[str] = None  # pointer back to the raw event (its own event_id/id)
     target_process_name: Optional[str] = None  # Sysmon 8/10: the process being accessed / injected into
+    # --- context fields (added later, all optional) ---
+    provider: Optional[str] = None            # Windows event provider, e.g. Microsoft-Windows-Sysmon
+    event_code: Optional[str] = None          # Windows event id as text, e.g. "4688"
+    signature: Optional[str] = None           # Suricata alert signature text
+    signature_id: Optional[str] = None        # Suricata alert signature id
+    signature_category: Optional[str] = None  # Suricata alert category
+    dns_query: Optional[str] = None           # DNS name asked (Suricata dns)
+    tls_sni: Optional[str] = None             # TLS server name (Suricata tls)
+    http_host: Optional[str] = None           # HTTP host header (Suricata http)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -320,6 +329,27 @@ def _clean_win_text(s: Optional[str]) -> Optional[str]:
     return s.replace('\\"', '"').replace("\\\\", "\\")
 
 
+def _fill_context_fields(raw: Dict[str, Any], ev: NormalizedEvent) -> None:
+    """Read provider / event code (Windows) and signature / DNS / TLS / HTTP names (Suricata)
+    straight from the raw event. Only fills fields that exist; never overwrites."""
+    provider = _get_path(raw, "data.win.system.providerName")
+    code = _get_path(raw, "data.win.system.eventID")
+    if provider is not None:
+        ev.provider = str(provider)
+    if code is not None:
+        ev.event_code = str(code)
+    if ev.source_type == "suricata":
+        def text(path: str) -> Optional[str]:
+            v = _get_path(raw, path)
+            return None if v is None else str(v)
+        ev.signature = text("data.alert.signature")
+        ev.signature_id = text("data.alert.signature_id")
+        ev.signature_category = text("data.alert.category")
+        ev.dns_query = text("data.dns.rrname")
+        ev.tls_sni = text("data.tls.sni")
+        ev.http_host = text("data.http.hostname")
+
+
 def _fill_sysmon_extras(raw: Dict[str, Any], ev: NormalizedEvent) -> None:
     """
     Fallbacks read straight from Sysmon eventdata so these events do not
@@ -376,6 +406,7 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
             raw_ref=str(raw_id),
         )
         _fill_sysmon_extras(raw, event)
+        _fill_context_fields(raw, event)
         event.process_name = _clean_win_text(event.process_name)
         event.parent_process_name = _clean_win_text(event.parent_process_name)
         event.target_process_name = _clean_win_text(event.target_process_name)
@@ -702,6 +733,13 @@ def _mark_lineage(events: List[NormalizedEvent], markers: List[str]) -> None:
         if parent_hit and ev._parent_instance is not None:                        # type: ignore[attr-defined]
             tainted[ev._parent_instance] = True                                   # type: ignore[attr-defined]
         tainted[ev._instance] = tainted.get(ev._instance, False) or parent_tainted or hit(ev.process_name)  # type: ignore[attr-defined]
+
+    # Any event whose OWN program is a marker program is covered too, even when the start of that
+    # process was not seen (it began before the log, or only its file / registry / DNS events exist).
+    for ev in events:
+        inst = getattr(ev, "_instance", None)
+        if inst is not None and hit(ev.process_name):
+            tainted[inst] = True
 
     for ev in events:
         inst = getattr(ev, "_instance", None)

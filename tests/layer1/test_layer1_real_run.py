@@ -93,6 +93,17 @@ def test_lineage_does_not_leak_through_pid_reuse():
     assert flags == {"g1": True, "g1dns": True, "a0": False, "a1": False, "a1net": False}
 
 
+def test_events_of_a_marker_program_are_flagged_even_without_its_start_event():
+    """e.g. file events of an allowlisted tool whose process started before the log began."""
+    evs = [
+        ev("f1", 10, event_kind="file_create", process_id=50, process_name="C:\\Tools\\deskapp\\selenium-manager.exe"),
+        ev("f2", 11, event_kind="file_create", process_id=51, process_name="C:\\Windows\\other.exe"),
+    ]
+    apply_safety_override(evs)
+    apply_noise_rules(evs, LINEAGE_RULE)
+    assert evs[0].is_noise and not evs[1].is_noise
+
+
 def test_soft_protection_needs_override_but_hard_protection_never_yields():
     anchor = ev("anchor", 5, rule_level=15, mitre_ids=["T1059"], event_kind="alert", process_id=1)
     soft = ev("soft", 4, process_id=11, parent_process_id=1, parent_process_name=SEL, process_name="cmd.exe")
