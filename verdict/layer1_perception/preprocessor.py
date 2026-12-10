@@ -867,6 +867,7 @@ def run_pipeline(
     Tuple[List[NormalizedEvent], List[IncidentGroup]]
     | Tuple[List[NormalizedEvent], List[IncidentGroup], IngestStats]
 ):
+    """Normalize and group events; optionally return ingestion counts and error totals."""
     if type(include_stats) is not bool:
         raise TypeError("include_stats must be a bool")
     field_map = load_field_map()
