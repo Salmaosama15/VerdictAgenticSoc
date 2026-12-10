@@ -4,18 +4,22 @@ tests/layer1/test_layer1_grouping.py
 Entity-group time segmentation: a long-running parent (e.g. an attack agent running steps for
 an hour) must not become one huge group. Synthetic events, no fixtures needed.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, group_events, GROUP_MAX_SPAN_SECONDS, GROUP_MAX_EVENTS, GROUP_SPLIT_GAP_SECONDS,
+    GROUP_MAX_EVENTS,
+    GROUP_MAX_SPAN_SECONDS,
+    GROUP_SPLIT_GAP_SECONDS,
+    NormalizedEvent,
+    group_events,
 )
 
-BASE = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+             "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 

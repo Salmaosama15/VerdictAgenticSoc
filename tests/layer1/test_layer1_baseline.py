@@ -3,20 +3,23 @@ tests/layer1/test_layer1_baseline.py
 
 Tests for baseline-fingerprint noise matching (synthetic events; no fixtures needed).
 """
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, apply_noise_rules, apply_safety_override,
-    build_baseline_fingerprints, process_fingerprint,
+    NormalizedEvent,
+    apply_noise_rules,
+    apply_safety_override,
+    build_baseline_fingerprints,
+    process_fingerprint,
 )
 
-BASE = datetime(2026, 11, 28, 21, 40, tzinfo=timezone.utc)
+BASE = datetime(2026, 11, 28, 21, 40, tzinfo=UTC)
 
 
 def proc(i, name, cmd, parent="x.exe", source="wazuh_sysmon", **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=i)).isoformat(), host="h1",
-             source_type=source, event_kind="process_create", process_name=name,
-             command_line=cmd, parent_process_name=parent, process_id=100 + i)
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=i)).isoformat(), "host": "h1",
+             "source_type": source, "event_kind": "process_create", "process_name": name,
+             "command_line": cmd, "parent_process_name": parent, "process_id": 100 + i}
     d.update(kw)
     return NormalizedEvent(**d)
 
@@ -88,7 +91,7 @@ def test_missing_baseline_file_does_nothing():
 def test_inventory_and_compliance_scans_are_classified_but_not_flagged_as_noise():
     """They are labelled for clarity, but never hidden: inventory snapshots can list attacker
     processes and connections, so no rule flags them by default."""
-    from verdict.layer1_perception.preprocessor import normalize, load_noise_rules
+    from verdict.layer1_perception.preprocessor import load_noise_rules, normalize
     fm = {"common": {"timestamp": "timestamp", "host": "agent.name"}}
     sca = {"timestamp": "2026-12-05T12:00:00.000+0000", "agent": {"name": "ws-01"}, "id": "1",
            "decoder": {"name": "sca"}, "location": "sca", "data": {"sca": {"type": "check"}}}

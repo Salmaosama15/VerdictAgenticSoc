@@ -12,14 +12,20 @@ that happen to share an attack PID and fails for the wrong reason.
 """
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, apply_noise_rules, apply_safety_override, ensure_unique_event_ids,
-    group_events, run_pipeline, _is_external_ip, load_jsonl,
+    NormalizedEvent,
+    _is_external_ip,
+    apply_noise_rules,
+    apply_safety_override,
+    ensure_unique_event_ids,
+    group_events,
+    load_jsonl,
+    run_pipeline,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,7 +54,7 @@ def _discover_runs():
 RUNS = _discover_runs()
 
 
-BASE = datetime(2026, 11, 28, 20, 42, tzinfo=timezone.utc)
+BASE = datetime(2026, 11, 28, 20, 42, tzinfo=UTC)
 SEL = "C:\\Tools\\deskapp\\selenium-manager.exe"
 LINEAGE_RULE = [{
     "id": "benign-automation-lineage", "description": "allowlisted benign automation lineage",
@@ -59,8 +65,8 @@ LINEAGE_RULE = [{
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+             "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 
@@ -146,8 +152,8 @@ def _parse_time(v):
     if not v:
         return None
     try:
-        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        dt = datetime.fromisoformat(str(v))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
     except ValueError:
         return None
 
@@ -191,7 +197,7 @@ def test_no_caldera_attack_process_is_flagged_noise(run_dir):
     report_file = _report_path(run_dir)
     assert report_file.exists(), f"no usable CALDERA report in {run_dir / 'ground-truth'}"
     raw = load_jsonl(events_file)
-    normalized, groups = run_pipeline(raw)
+    normalized, _groups = run_pipeline(raw)
     steps, agent_pids = _read_key(report_file)
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 

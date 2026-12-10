@@ -6,17 +6,17 @@ and storing the same run twice replaces it instead of duplicating it.
 """
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from verdict.layer1_perception.preprocessor import NormalizedEvent, group_events
 from verdict.layer1_perception.store import save_layer1
 
-BASE = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+             "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 

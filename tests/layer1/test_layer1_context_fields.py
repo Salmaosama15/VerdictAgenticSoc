@@ -4,10 +4,14 @@ tests/layer1/test_layer1_context_fields.py
 The context fields (Windows provider / event code, Suricata signature, DNS / TLS / HTTP names) are
 filled from the raw event, and the suricata-stats rule also flags stats near a high-level alert.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from verdict.layer1_perception.preprocessor import (
-    NormalizedEvent, apply_noise_rules, apply_safety_override, load_noise_rules, normalize,
+    NormalizedEvent,
+    apply_noise_rules,
+    apply_safety_override,
+    load_noise_rules,
+    normalize,
 )
 
 FM = {"common": {"timestamp": "timestamp", "host": "agent.name"}}
@@ -40,7 +44,7 @@ def test_missing_context_fields_stay_empty():
 
 
 def test_suricata_stats_near_a_high_level_alert_is_still_flagged():
-    base = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
     anchor = NormalizedEvent(event_id="a", ts=base.isoformat(), host="h", source_type="wazuh_sysmon",
                              event_kind="alert", rule_level=15, mitre_ids=["T1059"])
     stats = NormalizedEvent(event_id="s", ts=(base + timedelta(seconds=5)).isoformat(), host="h",

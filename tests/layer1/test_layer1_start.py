@@ -7,11 +7,15 @@ and other rows in the same table (e.g. raw Wazuh events) are left alone.
 """
 import importlib.util
 import json
-import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from verdict.layer1_perception.collector import connect, make_event, query_events, save_events
+from verdict.layer1_perception.collector import (
+    connect,
+    make_event,
+    query_events,
+    save_events,
+)
 from verdict.layer1_perception.preprocessor import NormalizedEvent, group_events
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,12 +23,12 @@ spec = importlib.util.spec_from_file_location("start_layer1", ROOT / "scripts" /
 start_layer1 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(start_layer1)
 
-BASE = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
 
 def ev(i, s, **kw):
-    d = dict(event_id=str(i), ts=(BASE + timedelta(seconds=s)).isoformat(), host="h1",
-             source_type="wazuh_sysmon", event_kind="process_create")
+    d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
+             "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 
