@@ -57,6 +57,96 @@ def _valid_controls(items: Any) -> tuple[list[CandidateControl], int]:
     return valid, len(items) - len(valid)
 
 
+def _hint_technique_ids(hints: list[dict[str, Any] | str]) -> set[str]:
+    technique_ids = set()
+    for hint in hints:
+        if isinstance(hint, str):
+            technique_id = hint
+        elif isinstance(hint, dict):
+            technique_id = hint.get("technique_id") or hint.get("id") or ""
+        else:
+            continue
+        normalized = str(technique_id).strip().upper()
+        if normalized:
+            technique_ids.add(normalized)
+    return technique_ids
+
+
+def _event_technique_ids(events: list[dict[str, Any]]) -> list[str]:
+    technique_ids = []
+    seen = set()
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        values = [event.get("technique_id"), event.get("mitre_id")]
+        for key in ("technique_ids", "mitre_ids", "ttp_ids"):
+            raw_values = event.get(key)
+            if isinstance(raw_values, list):
+                values.extend(raw_values)
+        for value in values:
+            if isinstance(value, str) and value.strip():
+                normalized = value.strip().upper()
+                if normalized not in seen:
+                    seen.add(normalized)
+                    technique_ids.append(normalized)
+    return technique_ids
+
+
+def _clarity_confidence(
+    events: list[dict[str, Any]],
+    timeline_count: int,
+    hints: list[dict[str, Any] | str],
+    ttp_matches: list[Any],
+    initial_gaps: list[str],
+    remaining_gaps: list[str],
+) -> tuple[float, dict[str, float]]:
+    event_ids = {
+        event_id
+        for event in events
+        if (event_id := extract_event_id(event)) is not None
+    }
+    evidence_coverage = timeline_count / len(event_ids) if event_ids else 0.0
+    candidate_techniques = _hint_technique_ids(hints)
+    grounded_techniques = {match.technique_id for match in ttp_matches}
+    ttp_grounding = (
+        len(candidate_techniques.intersection(grounded_techniques)) / len(candidate_techniques)
+        if candidate_techniques else 0.5
+    )
+    gap_completion = (
+        max(0, len(initial_gaps) - len(remaining_gaps)) / len(initial_gaps)
+        if initial_gaps else 1.0
+    )
+    components = {
+        "evidence_coverage": min(1.0, evidence_coverage),
+        "ttp_grounding": min(1.0, ttp_grounding),
+        "gap_completion": min(1.0, gap_completion),
+    }
+    return sum(components.values()) / len(components), components
+
+
+def _refresh_summary(
+    initial_summary: str,
+    newly_collected_count: int,
+    ttp_matches: list[Any],
+    unresolved_gaps: list[str],
+) -> str:
+    updates = []
+    if newly_collected_count:
+        updates.append(
+            f"NOna collection added {newly_collected_count} event(s) to the investigation."
+        )
+    if ttp_matches:
+        grounded_matches = ", ".join(
+            f"{match.technique_id} ({len(match.supporting_event_ids)} supporting event(s))"
+            for match in ttp_matches
+        )
+        updates.append(f"Grounded ATT&CK matches: {grounded_matches}.")
+    if unresolved_gaps:
+        updates.append(f"{len(unresolved_gaps)} evidence gap(s) remain unresolved.")
+    base = initial_summary.strip()
+    return " ".join(part for part in (base, *updates) if part)
+
+
 class PerceptionPipeline:
     """
     Orchestrates the final stages of Layer 1 (Perception):
@@ -91,8 +181,11 @@ class PerceptionPipeline:
         self.strict_technique_grounding = strict_technique_grounding
         self.generate_candidate_controls = generate_candidate_controls
         self.recorded_feedback: list[FeedbackRecord] = []
+        self._latest_output: PerceptionOutput | None = None
+        self._pending_feedback_audit: list[dict[str, Any]] = []
 
     def run(self, incident: EnrichedIncidentInput) -> PerceptionOutput:
+        self._latest_output = None
         working_controls, invalid_initial_controls = _valid_controls(incident.candidate_controls)
 
         audit: list[AuditEntry] = [
@@ -107,6 +200,15 @@ class PerceptionPipeline:
                 },
             )
         ]
+        for entry in self._pending_feedback_audit:
+            audit.append(
+                AuditEntry(
+                    step=entry["step"],
+                    detail=entry["detail"],
+                    metadata=dict(entry["metadata"]),
+                )
+            )
+        self._pending_feedback_audit.clear()
 
         def _on_prior_error(exc: Exception) -> None:
             audit.append(
@@ -117,21 +219,39 @@ class PerceptionPipeline:
                 )
             )
 
+        def _on_prior_read(status: str, technique_count: int, error_type: str | None) -> None:
+            audit.append(
+                AuditEntry(
+                    step="shared_store_read",
+                    detail=f"Shared store technique lookup {status}",
+                    metadata={
+                        "status": status,
+                        "confirmed_technique_count": technique_count,
+                        "error_type": error_type,
+                        "incident_id": incident.incident_id,
+                    },
+                )
+            )
+
         prior_techniques = load_prior_confirmed_techniques(
             shared_store=self.shared_store,
             fallback_feedback=self.recorded_feedback,
             incident_id=incident.incident_id,
             on_error=_on_prior_error,
+            on_read=_on_prior_read,
         )
 
         working_events = list(incident.events)
         working_hosts = _clean_str_list(incident.hosts) or ["unknown-host"]
         working_gaps = normalize_gaps(incident.missing_evidence)
+        initial_gaps = list(working_gaps)
         working_hints: list[dict[str, Any] | str] = list(incident.ttp_hints)
         working_refs = _clean_str_list(incident.context_refs)
 
         iterations_used = 0
         stalled = False
+        total_added_events = 0
+        newly_collected_events: list[dict[str, Any]] = []
 
         while True:
             decision = evaluate_sufficiency(
@@ -223,8 +343,10 @@ class PerceptionPipeline:
                 eid = extract_event_id(ev)
                 if eid is not None and eid not in existing_ids:
                     working_events.append(ev)
+                    newly_collected_events.append(ev)
                     existing_ids.add(eid)
                     added_count += 1
+            total_added_events += added_count
 
             for host in _clean_str_list(fetched.get("pivoted_hosts")):
                 if host not in working_hosts:
@@ -296,6 +418,25 @@ class PerceptionPipeline:
                 )
                 break
 
+        existing_hint_ids = _hint_technique_ids(working_hints)
+        explicit_event_hints = [
+            technique_id
+            for technique_id in _event_technique_ids(newly_collected_events)
+            if technique_id not in existing_hint_ids
+        ]
+        working_hints.extend(explicit_event_hints)
+        if explicit_event_hints:
+            audit.append(
+                AuditEntry(
+                    step="event_technique_hints_merged",
+                    detail=(
+                        f"Added {len(explicit_event_hints)} newly collected event "
+                        "technique hint(s)"
+                    ),
+                    metadata={"technique_ids": explicit_event_hints},
+                )
+            )
+
         profile = build_profile(
             events=working_events,
             ttp_hints=working_hints,
@@ -316,6 +457,27 @@ class PerceptionPipeline:
                     "dropped_ungrounded_events": profile.dropped_ungrounded_event_count,
                     "duplicate_events": profile.duplicate_event_count,
                 },
+            )
+        )
+        clarity_confidence, clarity_components = _clarity_confidence(
+            events=working_events,
+            timeline_count=len(profile.timeline),
+            hints=working_hints,
+            ttp_matches=profile.ttp_matches,
+            initial_gaps=initial_gaps,
+            remaining_gaps=final_sufficiency.remaining_gaps,
+        )
+        refreshed_summary = _refresh_summary(
+            incident.summary,
+            total_added_events,
+            profile.ttp_matches,
+            final_sufficiency.declared_uncertainties,
+        )
+        audit.append(
+            AuditEntry(
+                step="clarity_confidence_computed",
+                detail=f"Computed clarity confidence {clarity_confidence:.3f}",
+                metadata=clarity_components,
             )
         )
 
@@ -363,10 +525,10 @@ class PerceptionPipeline:
             for entry in audit
         ]
 
-        return PerceptionOutput(
+        output = PerceptionOutput(
             incident_id=incident.incident_id,
             hosts=working_hosts,
-            summary=incident.summary,
+            summary=refreshed_summary,
             timeline=profile.timeline,
             ttp_matches=profile.ttp_matches,
             evidence_sufficient=final_sufficiency.evidence_sufficient,
@@ -379,12 +541,45 @@ class PerceptionPipeline:
             audit_trail=serialized_audit,
             context_refs=working_refs,
             prior_confirmed_techniques=prior_techniques,
+            clarity_confidence=clarity_confidence,
         )
+        self._latest_output = output
+        return output
 
     def apply_feedback(self, feedback: FeedbackRecord) -> FeedbackRecord:
         """Persist analyst or verification feedback into the Shared store, then the local log."""
-        return submit_feedback(
-            feedback=feedback,
-            shared_store=self.shared_store,
-            feedback_log=self.recorded_feedback,
-        )
+        try:
+            record = submit_feedback(
+                feedback=feedback,
+                shared_store=self.shared_store,
+                feedback_log=self.recorded_feedback,
+            )
+        except Exception as exc:
+            self._record_feedback_audit("failed", feedback, type(exc).__name__)
+            raise
+        status = "persisted" if self.shared_store is not None else "local_only"
+        self._record_feedback_audit(status, feedback, None)
+        return record
+
+    def _record_feedback_audit(
+        self,
+        status: str,
+        feedback: FeedbackRecord,
+        error_type: str | None,
+    ) -> None:
+        entry = {
+            "step": "feedback_persistence",
+            "detail": f"Feedback persistence {status}",
+            "metadata": {
+                "status": status,
+                "incident_id": feedback.incident_id,
+                "feedback_type": feedback.feedback_type,
+                "error_type": error_type,
+            },
+        }
+        if self._latest_output is not None:
+            self._latest_output.audit_trail.append(
+                {"timestamp": utc_now_iso(), **entry}
+            )
+        else:
+            self._pending_feedback_audit.append(entry)

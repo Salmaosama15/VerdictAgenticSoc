@@ -1,7 +1,12 @@
 import json
 import sqlite3
+import sys
 
+from scripts import run_layer1_pipeline
+from verdict.layer1_perception.local_gap_review import LocalFieldReviewer
 from verdict.layer1_perception.run_scope import file_sha256
+from verdict.perception import orchestrator as orchestrator_module
+from verdict.perception.enrichment import ExplainedIncident
 from verdict.perception.orchestrator import Layer1Orchestrator
 
 START = "2026-01-01T10:00:00.000000Z"
@@ -88,3 +93,192 @@ def test_full_offline_orchestrator(tmp_path):
     assert result["route_to"] in {"layer_2", "layer_3"}
     assert isinstance(result["timeline"], list)
     assert isinstance(result["audit_trail"], list)
+    assert result["perception_output"]["incident_id"] == result["incident_id"]
+    assert result["nona_collection"]["retrieved_evidence"][0]["event_id"] == "canonical-1"
+    assert result["nona_collection"]["routing_decision"] == result["route_to"]
+
+
+def test_cli_serializes_complete_datetime_output(tmp_path, monkeypatch):
+    db, manifest, policy = write_run_files(tmp_path)
+    output_path = tmp_path / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_layer1_pipeline.py",
+            str(db),
+            "--manifest",
+            str(manifest),
+            "--inventory-policy",
+            str(policy),
+            "--hosts",
+            "host-a",
+            "--start",
+            START,
+            "--end",
+            END,
+            "--chroma",
+            str(tmp_path / "chroma"),
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert run_layer1_pipeline.main() == 0
+    result = json.loads(output_path.read_text(encoding="utf-8"))
+
+    assert result["timeline"]
+    assert isinstance(result["timeline"][0]["timestamp"], str)
+    assert result["perception_output"]["timeline"][0]["timestamp"] == (
+        result["timeline"][0]["timestamp"]
+    )
+    assert 0.0 <= result["clarity_confidence"] <= 1.0
+    assert result["perception_output"]["clarity_confidence"] == result["clarity_confidence"]
+    assert "Grounded ATT&CK" in result["summary"]
+    assert result["perception_output"]["summary"] == result["summary"]
+    assert result["ttp_matches"]
+    assert result["candidate_controls"]
+    assert result["route_to"] == "layer_3"
+    assert result["audit_trail"]
+
+
+def test_offline_unsupported_gap_remains_declared(tmp_path):
+    db, manifest, policy = write_run_files(tmp_path)
+    gap = "Whether the observed executable is authorized"
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        missing_evidence=[gap],
+        chroma_path=str(tmp_path / "chroma"),
+        max_iterations=0,
+    ).run()
+
+    assert result["evidence_sufficient"] is False
+    assert len(result["declared_uncertainties"]) == 1
+    assert gap in result["declared_uncertainties"][0]
+    assert result["nona_collection"]["remaining_gaps"] == result["declared_uncertainties"]
+
+
+class FakePlannerClient:
+    external = True
+
+    def __init__(self):
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        self.payloads = []
+
+    def chat_json(self, system, user, retries=0):
+        self.payloads.append(json.loads(user))
+        self.usage["calls"] += 1
+        return {
+            "resolutions": [
+                {"gap": "Need DNS evidence", "evidence_groups": ["group-1"]},
+            ],
+        }
+
+
+def _capture_layer1_components(monkeypatch):
+    captured = {}
+    real_collector = orchestrator_module.EvidenceCollector
+    real_fetcher = orchestrator_module.PerceptionFetcher
+
+    def collector(*args, **kwargs):
+        instance = real_collector(*args, **kwargs)
+        captured["collector"] = instance
+        return instance
+
+    def fetcher(*args, **kwargs):
+        instance = real_fetcher(*args, **kwargs)
+        captured["fetcher"] = instance
+        return instance
+
+    monkeypatch.setattr(orchestrator_module, "EvidenceCollector", collector)
+    monkeypatch.setattr(orchestrator_module, "PerceptionFetcher", fetcher)
+    return captured
+
+
+def test_offline_orchestrator_disables_planner_and_connects_local_reviewer(
+    tmp_path, monkeypatch
+):
+    db, manifest, policy = write_run_files(tmp_path)
+    captured = _capture_layer1_components(monkeypatch)
+    external_client = FakePlannerClient()
+
+    Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        planner_client=external_client,
+        chroma_path=str(tmp_path / "chroma"),
+        max_iterations=0,
+    ).run()
+
+    collector = captured["collector"]
+    assert collector.plans_left == 0
+    assert collector.client is None
+    assert collector.allow_external_planner is False
+    assert external_client.payloads == []
+    assert isinstance(captured["fetcher"].local_reviewer, LocalFieldReviewer)
+    assert captured["fetcher"].local_reviewer.evidence_map == {"E1": "canonical-1"}
+    assert callable(captured["fetcher"].assessor)
+
+
+def test_external_orchestrator_wires_planner_and_grounded_reassessment(
+    tmp_path, monkeypatch
+):
+    db, manifest, policy = write_run_files(tmp_path)
+    captured = _capture_layer1_components(monkeypatch)
+    client = FakePlannerClient()
+    monkeypatch.setattr(
+        orchestrator_module.Enricher,
+        "enrich",
+        lambda _self, incident: ExplainedIncident(
+            incident_id=incident.incident_id,
+            summary="Synthetic incident",
+            missing_evidence=[],
+        ),
+    )
+
+    result = Layer1Orchestrator(
+        db=db,
+        manifest=manifest,
+        inventory_policy=policy,
+        authorized_hosts={"host-a"},
+        start=START,
+        end=END,
+        allow_external=True,
+        llm=client,
+        planner_client=client,
+        chroma_path=str(tmp_path / "chroma"),
+        max_iterations=0,
+    ).run()
+
+    collector = captured["collector"]
+    fetcher = captured["fetcher"]
+    assert collector.plans_left == 5
+    assert collector.client is client
+    assert collector.allow_external_planner is True
+    assert isinstance(fetcher.local_reviewer, LocalFieldReviewer)
+    assert fetcher.assessor is not None
+
+    assert result["nona_collection"]["semantic_reassessment_audit"] == []
+    collector.retrieved_evidence["retrieved-event-2"] = {
+        "event_id": "retrieved-event-2",
+        "source": "wazuh",
+        "host": "host-a",
+        "timestamp": START,
+        "payload": json.dumps({"data": {"event_type": "dns", "dest_ip": "198.51.100.10"}}),
+    }
+    decisions = fetcher.assessor(
+        ["Need DNS evidence"], [], frozenset({"retrieved-event-2"})
+    )
+
+    assert decisions == {"Need DNS evidence": ["retrieved-event-2"]}
+    assert "retrieved-event-2" not in json.dumps(client.payloads)
+    assert "198.51.100.10" not in json.dumps(client.payloads)

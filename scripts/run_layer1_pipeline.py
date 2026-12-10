@@ -25,15 +25,21 @@ def main() -> int:
     parser.add_argument("--ttp-hint", action="append", default=[], dest="ttp_hints")
     parser.add_argument("--chroma")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--allow-external", action="store_true")
+    parser.add_argument(
+        "--allow-external",
+        action="store_true",
+        help="Authorize external LLM enrichment, query planning, and semantic gap reassessment",
+    )
     parser.add_argument("--max-iterations", type=int, default=3)
     args = parser.parse_args()
 
     llm = None
+    planner_client = None
     if args.allow_external:
-        from verdict.common.llm_client import LLMClient
+        from verdict.layer1_perception.shared_planner_client import build_shared_client
 
-        llm = LLMClient(layer="L1")
+        planner_client = build_shared_client()
+        llm = planner_client
 
     orchestrator = Layer1Orchestrator(
         db=args.db,
@@ -49,10 +55,11 @@ def main() -> int:
         allow_external=args.allow_external,
         chroma_path=args.chroma,
         llm=llm,
+        planner_client=planner_client,
         max_iterations=args.max_iterations,
     )
     result = orchestrator.run()
-    rendered = json.dumps(result, indent=2, ensure_ascii=False)
+    rendered = json.dumps(result, indent=2, ensure_ascii=False, default=str)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding="utf-8")
