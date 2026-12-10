@@ -34,10 +34,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from verdict.layer1_perception.preprocessor import (  # noqa: E402
-    normalize, apply_safety_override, apply_noise_rules, group_events,
-    load_field_map, load_noise_rules, MITRE_PROTECTION_MIN_LEVEL, _get_path,
-    ensure_unique_event_ids, load_jsonl,
+from verdict.layer1_perception.preprocessor import (
+    MITRE_PROTECTION_MIN_LEVEL,
+    _get_path,
+    apply_noise_rules,
+    apply_safety_override,
+    ensure_unique_event_ids,
+    group_events,
+    load_field_map,
+    load_noise_rules,
+    normalize,
 )
 
 # --- colours (blue = the parts to look at). Off when output is redirected or NO_COLOR is set. ---

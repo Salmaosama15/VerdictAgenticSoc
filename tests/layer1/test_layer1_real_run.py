@@ -11,7 +11,6 @@ by PID alone, delete it: Windows reuses PIDs, so it also counts benign processes
 that happen to share an attack PID and fails for the wrong reason.
 """
 import json
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -67,6 +66,7 @@ LINEAGE_RULE = [{
 def ev(i, s, **kw):
     d = {"event_id": str(i), "ts": (BASE + timedelta(seconds=s)).isoformat(), "host": "h1",
              "source_type": "wazuh_sysmon", "event_kind": "process_create"}
+         "source_type": "wazuh_sysmon", "event_kind": "process_create"}
     d.update(kw)
     return NormalizedEvent(**d)
 
@@ -182,6 +182,15 @@ def _read_key(report_path):
             times = [t for t in (_parse_time(st.get(k)) for k in ("delegated", "agent_reported_time", "run", "finish"))
                      if t is not None]
             steps.append((pid, min(times) if times else None, max(times) if times else None))
+            t = None
+            run = st.get("run")
+            if run:
+                try:
+                    dt = datetime.fromisoformat(str(run))
+                    t = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+                except ValueError:
+                    pass
+            steps.append((pid, t))
     hg = report.get("host_group") or []
     for agent in (hg.values() if isinstance(hg, dict) else hg):
         try:
@@ -199,6 +208,11 @@ def test_no_caldera_attack_process_is_flagged_noise(run_dir):
     raw = load_jsonl(events_file)
     normalized, _groups = run_pipeline(raw)
     steps, agent_pids = _read_key(report_file)
+@pytest.mark.skipif(not (SMOKE01.exists() and CALDERA_REPORT.exists()), reason="real APT29 fixtures not present")
+def test_no_caldera_attack_process_is_flagged_noise():
+    raw = [json.loads(l) for l in SMOKE01.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    normalized, _groups = run_pipeline(raw)
+    steps, agent_pids = _read_key()
     assert steps and agent_pids, "could not read steps / agent pid from the CALDERA report"
 
     by_pid = {}
