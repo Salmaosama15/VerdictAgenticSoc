@@ -58,6 +58,35 @@ def test_retrieval_and_feedback(tmp_path):
     assert "FB:INC-1" in store.query(store.shared, "encoded powershell", 1)
 
 
+def test_collection_counts_report_all_rag_collections(tmp_path):
+    store = VectorStore(path=str(tmp_path / "chroma"))
+
+    assert store.collection_counts() == {
+        "mitre_attack": 0,
+        "lab_context": 0,
+        "shared_store": 0,
+    }
+
+    store.upsert(
+        store.mitre,
+        ["MITRE:T1059"],
+        ["PowerShell"],
+        [{"technique_id": "T1059"}],
+    )
+    store.upsert(
+        store.shared,
+        ["FB:INC-1"],
+        ["Confirmed incident"],
+        [{"incident_id": "INC-1"}],
+    )
+
+    assert store.collection_counts() == {
+        "mitre_attack": 1,
+        "lab_context": 0,
+        "shared_store": 1,
+    }
+
+
 def test_shared_store_is_incident_scoped(tmp_path):
     store = VectorStore(path=str(tmp_path / "shared"))
     store.record_feedback(FeedbackRecord(

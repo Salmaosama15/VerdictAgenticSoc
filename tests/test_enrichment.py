@@ -92,14 +92,21 @@ def test_enrich_drops_ungrounded_ttps(tmp_path):
             }
         },
     )
-    result = Enricher(store=store, llm=FakeLLM()).enrich(
-        Incident(incident_id="INC-1", events=[event])
-    )
+    enricher = Enricher(store=store, llm=FakeLLM())
+    result = enricher.enrich(Incident(incident_id="INC-1", events=[event]))
 
     assert [h.technique_id for h in result.ttp_hints] == ["T1059.001"]
     assert len(result.validation_notes) == 2
     assert result.missing_evidence == ["parent process tree on WIN-01"]
     assert any(ref.startswith("MITRE:") for ref in result.context_refs)
+    assert enricher.last_retrieval_audit["metadata"]["collections"]["mitre_attack"] == {
+        "available_count": 2,
+        "retrieved_count": 2,
+    }
+    assert enricher.last_retrieval_audit["metadata"]["collections"]["lab_context"] == {
+        "available_count": 0,
+        "retrieved_count": 0,
+    }
 
 
 @pytest.mark.parametrize(

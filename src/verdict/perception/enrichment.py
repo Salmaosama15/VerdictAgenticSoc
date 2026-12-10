@@ -158,18 +158,34 @@ class Enricher:
     def __init__(self, store: VectorStore | None = None, llm=None):
         self.store = store or VectorStore()
         self.llm = llm  # created lazily so tests and retrieval work without an API key
+        self.last_retrieval_audit: dict[str, Any] | None = None
 
     def retrieve(
         self, incident: Incident, k_mitre: int = 6, k_lab: int = 3, k_fb: int = 3
     ) -> dict[str, str]:
         query = "\n".join(event_text(e) for e in incident.events[:25])[:3000]
         ctx: dict[str, str] = {}
-        for col, k in (
-            (self.store.mitre, k_mitre),
-            (self.store.lab, k_lab),
-            (self.store.shared, k_fb),
+        collection_results = {}
+        for name, col, k in (
+            ("mitre_attack", self.store.mitre, k_mitre),
+            ("lab_context", self.store.lab, k_lab),
+            ("shared_store", self.store.shared, k_fb),
         ):
-            ctx.update(self.store.query(col, query, k))
+            available_count = col.count()
+            results = self.store.query(col, query, k)
+            ctx.update(results)
+            collection_results[name] = {
+                "available_count": available_count,
+                "retrieved_count": len(results),
+            }
+        self.last_retrieval_audit = {
+            "step": "rag_retrieval",
+            "detail": "Recorded Stage B retrieval counts by collection",
+            "metadata": {
+                "collections": collection_results,
+                "total_retrieved_count": len(ctx),
+            },
+        }
         return ctx
 
     def enrich(self, incident: Incident) -> ExplainedIncident:

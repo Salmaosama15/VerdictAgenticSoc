@@ -84,6 +84,11 @@ def main() -> int:
         help="Authorize external LLM enrichment, query planning, and semantic gap reassessment",
     )
     parser.add_argument(
+        "--allow-empty-rag",
+        action="store_true",
+        help="Permit external enrichment when MITRE or lab RAG collections are empty",
+    )
+    parser.add_argument(
         "--max-iterations",
         type=_parse_max_iterations,
         default=3,
@@ -116,6 +121,7 @@ def main() -> int:
         planner_client=planner_client,
         max_iterations=args.max_iterations,
         include_raw_payloads=args.include_raw_payloads,
+        allow_empty_rag=args.allow_empty_rag,
     )
     result = orchestrator.run()
     rendered = dumps_strict(result)

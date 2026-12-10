@@ -307,6 +307,7 @@ def test_external_inputs_merge_with_fake_stage_b_and_ungrounded_hint_is_declared
         missing_evidence=["need AUDIT logs", "CLI gap"],
         ttp_hints=["t1059.001", "T1003.001"],
         allow_external=True,
+        allow_empty_rag=True,
         llm=FakeProvider(),
         max_iterations=0,
         chroma_path=str(tmp_path / "chroma"),
@@ -321,6 +322,82 @@ def test_external_inputs_merge_with_fake_stage_b_and_ungrounded_hint_is_declared
     assert any("CLI ATT&CK hint T1003.001" in item
                for item in result["declared_uncertainties"])
     assert any("Need audit logs" in item for item in result["declared_uncertainties"])
+    assert result["rag_readiness"]["status"] == "empty_allowed"
+    assert result["rag_readiness"]["collections"] == {
+        "mitre_attack": 0,
+        "lab_context": 0,
+        "shared_store": 0,
+    }
+    assert any(entry["step"] == "rag_preflight" for entry in result["audit_trail"])
+    assert any(entry["step"] == "shared_store_read" for entry in result["audit_trail"])
+
+
+def test_external_enrichment_rejects_empty_required_rag_before_llm_call(
+    tmp_path, monkeypatch
+):
+    db, manifest, policy = write_run_files(tmp_path)
+    enrich_called = False
+
+    def fail_if_called(_self, _incident):
+        nonlocal enrich_called
+        enrich_called = True
+        raise AssertionError("RAG preflight must run before external enrichment")
+
+    monkeypatch.setattr(orchestrator_module.Enricher, "enrich", fail_if_called)
+    with pytest.raises(ValueError, match="requires populated RAG collections"):
+        Layer1Orchestrator(
+            db=db,
+            manifest=manifest,
+            inventory_policy=policy,
+            authorized_hosts={"host-a"},
+            start=START,
+            end=END,
+            allow_external=True,
+            llm=object(),
+            chroma_path=str(tmp_path / "empty-chroma"),
+        ).run()
+
+    assert enrich_called is False
+
+
+def test_cli_passes_allow_empty_rag_to_orchestrator(tmp_path, monkeypatch):
+    db, manifest, policy = write_run_files(tmp_path)
+    captured = {}
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def run(self):
+            return {"result": "ok"}
+
+    monkeypatch.setattr(run_layer1_pipeline, "Layer1Orchestrator", FakeOrchestrator)
+    output_path = tmp_path / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_layer1_pipeline.py",
+            str(db),
+            "--manifest",
+            str(manifest),
+            "--inventory-policy",
+            str(policy),
+            "--hosts",
+            "host-a",
+            "--start",
+            START,
+            "--end",
+            END,
+            "--allow-empty-rag",
+            "--output",
+            str(output_path),
+        ],
+    )
+
+    assert run_layer1_pipeline.main() == 0
+    assert captured["allow_empty_rag"] is True
+    assert json.loads(output_path.read_text(encoding="utf-8")) == {"result": "ok"}
 
 
 def test_raw_payload_rejects_non_standard_json_constants(tmp_path):
@@ -445,6 +522,7 @@ def test_external_enrichment_provider_failure_falls_back_and_declares_uncertaint
         end=END,
         chroma_path=str(tmp_path / "chroma"),
         allow_external=True,
+        allow_empty_rag=True,
         llm=BrokenProvider(),
     ).run()
     fallback = next(
@@ -480,6 +558,7 @@ def test_external_enrichment_schema_failure_falls_back(tmp_path):
         end=END,
         chroma_path=str(tmp_path / "chroma"),
         allow_external=True,
+        allow_empty_rag=True,
         llm=MalformedProvider(),
     ).run()
 
@@ -508,6 +587,7 @@ def test_external_enrichment_does_not_swallow_programming_errors(tmp_path):
         end=END,
         chroma_path=str(tmp_path / "chroma"),
         allow_external=True,
+        allow_empty_rag=True,
         llm=ProgrammingBug(),
     )
 
@@ -720,6 +800,7 @@ def test_external_orchestrator_wires_planner_and_grounded_reassessment(
         start=START,
         end=END,
         allow_external=True,
+        allow_empty_rag=True,
         llm=client,
         planner_client=client,
         chroma_path=str(tmp_path / "chroma"),

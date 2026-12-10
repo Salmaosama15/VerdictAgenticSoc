@@ -324,6 +324,7 @@ class Layer1Orchestrator:
         reassessor: Any = None,
         max_iterations: int = 3,
         include_raw_payloads: bool = False,
+        allow_empty_rag: bool = False,
     ) -> None:
         self.db = Path(db)
         self.manifest = Path(manifest)
@@ -344,7 +345,10 @@ class Layer1Orchestrator:
         self.max_iterations = max_iterations
         if type(include_raw_payloads) is not bool:
             raise TypeError("include_raw_payloads must be a bool")
+        if type(allow_empty_rag) is not bool:
+            raise TypeError("allow_empty_rag must be a bool")
         self.include_raw_payloads = include_raw_payloads
+        self.allow_empty_rag = allow_empty_rag
 
     def run(self) -> dict[str, Any]:
         scope = open_run_scope(
@@ -397,6 +401,24 @@ class Layer1Orchestrator:
             VectorStore(path=self.chroma_path)
             if self.chroma_path
             else VectorStore()
+        )
+        rag_collection_counts = vector_store.collection_counts()
+        required_rag_collections = ("mitre_attack", "lab_context")
+        missing_rag_collections = [
+            name for name in required_rag_collections if rag_collection_counts[name] == 0
+        ]
+        if self.allow_external and missing_rag_collections and not self.allow_empty_rag:
+            missing = ", ".join(missing_rag_collections)
+            raise ValueError(
+                f"External enrichment requires populated RAG collections ({missing}); "
+                "use --allow-empty-rag to explicitly allow missing context"
+            )
+        rag_readiness_status = (
+            "not_required_offline"
+            if not self.allow_external
+            else "empty_allowed"
+            if missing_rag_collections
+            else "ready"
         )
         if self.shared_store is None:
             self.shared_store = vector_store
@@ -525,6 +547,24 @@ class Layer1Orchestrator:
             output.audit_trail.append(
                 {"timestamp": utc_now_iso(), **stage_b_fallback_audit}
             )
+        output.audit_trail.append(
+            {
+                "timestamp": utc_now_iso(),
+                "step": "rag_preflight",
+                "detail": f"Stage B RAG readiness: {rag_readiness_status}",
+                "metadata": {
+                    "status": rag_readiness_status,
+                    "collections": rag_collection_counts,
+                    "required_collections": list(required_rag_collections),
+                    "empty_required_collections": missing_rag_collections,
+                    "allow_empty_rag": self.allow_empty_rag,
+                },
+            }
+        )
+        if enricher.last_retrieval_audit is not None:
+            output.audit_trail.append(
+                {"timestamp": utc_now_iso(), **enricher.last_retrieval_audit}
+            )
         if (
             stage_b_fallback_uncertainty is not None
             and stage_b_fallback_uncertainty not in output.declared_uncertainties
@@ -578,6 +618,13 @@ class Layer1Orchestrator:
             "prior_confirmed_techniques": output.prior_confirmed_techniques,
             "stage_b_validation_notes": explained.validation_notes,
             "input_merge": input_merge,
+            "rag_readiness": {
+                "status": rag_readiness_status,
+                "collections": rag_collection_counts,
+                "required_collections": list(required_rag_collections),
+                "empty_required_collections": missing_rag_collections,
+                "allow_empty_rag": self.allow_empty_rag,
+            },
             "audit_trail": output.audit_trail,
             "perception_output": output,
             "nona_collection": {

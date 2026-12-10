@@ -19,6 +19,14 @@ class VectorStore:
         self.shared = self.db.get_or_create_collection("shared_store", metadata=meta)
         self._feedback_log = []
 
+    def collection_counts(self) -> dict[str, int]:
+        """Return readiness counts for the three persisted RAG collections."""
+        return {
+            "mitre_attack": self.mitre.count(),
+            "lab_context": self.lab.count(),
+            "shared_store": self.shared.count(),
+        }
+
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
         for i in range(0, len(ids), batch):
