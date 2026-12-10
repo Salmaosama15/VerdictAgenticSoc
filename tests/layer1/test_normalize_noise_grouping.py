@@ -360,7 +360,3 @@ def extract_attack_pids(report: dict) -> set:
                 except (TypeError, ValueError):
                     pass
     return pids
-
-
-
-  

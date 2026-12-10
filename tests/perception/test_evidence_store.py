@@ -141,4 +141,3 @@ def test_missing_time_window(store):
 
     with pytest.raises(QueryGuardError):
         store.retrieve(query)
-

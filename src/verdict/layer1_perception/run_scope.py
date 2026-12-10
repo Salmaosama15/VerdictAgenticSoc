@@ -168,4 +168,3 @@ def open_run_scope(db, manifest_path, policy_path, *, authorized_hosts, start, e
         if not db_hosts <= endpoints:
             raise ValueError('Database host outside manifest endpoints')
     return RunScope(manifest['run_id'], frozenset(hosts), start, end, inventory, store)
-

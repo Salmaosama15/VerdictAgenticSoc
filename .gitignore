@@ -49,3 +49,5 @@ lab/**/*.dll
 logs/
 docker-compose.override.yml
 ci_dump.txt
+data/mitre/
+data/chroma/

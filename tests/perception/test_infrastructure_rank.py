@@ -270,4 +270,3 @@ def test_combined_discovery_and_ranking():
         item["status"] == "unverified"
         for item in ranked
     )
-

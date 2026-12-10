@@ -56,24 +56,26 @@ def test_retrieval_and_feedback(tmp_path):
 
     store.add_feedback("INC-1", "encoded powershell", ["T1059.001"], "true_positive")
     assert "FB:INC-1" in store.query(store.shared, "encoded powershell", 1)
-
-
 def test_shared_store_is_incident_scoped(tmp_path):
     store = VectorStore(path=str(tmp_path / "shared"))
-    store.record_feedback(FeedbackRecord(
-        incident_id="INC-A",
-        feedback_type="analyst_review",
-        verdict="true_positive",
-        notes="confirmed",
-        confirmed_techniques=["T1059.001", "t1003"],
-    ))
-    store.record_feedback(FeedbackRecord(
-        incident_id="INC-B",
-        feedback_type="analyst_review",
-        verdict="true_positive",
-        notes="confirmed",
-        confirmed_techniques=["T1078"],
-    ))
+    store.record_feedback(
+        FeedbackRecord(
+            incident_id="INC-A",
+            feedback_type="analyst_review",
+            verdict="true_positive",
+            notes="confirmed",
+            confirmed_techniques=["T1059.001", "t1003"],
+        )
+    )
+    store.record_feedback(
+        FeedbackRecord(
+            incident_id="INC-B",
+            feedback_type="analyst_review",
+            verdict="true_positive",
+            notes="confirmed",
+            confirmed_techniques=["T1078"],
+        )
+    )
 
     assert store.get_confirmed_techniques("INC-A") == ["T1003", "T1059.001"]
     assert store.get_confirmed_techniques("INC-B") == ["T1078"]

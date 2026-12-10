@@ -26,11 +26,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from verdict.layer1_perception.preprocessor import (  # noqa: E402
-    normalize, ensure_unique_event_ids, load_field_map, build_baseline_fingerprints,
-    DEFAULT_BASELINE, load_jsonl,
+from verdict.layer1_perception.preprocessor import (
+    DEFAULT_BASELINE,
+    build_baseline_fingerprints,
+    ensure_unique_event_ids,
+    load_field_map,
+    load_jsonl,
+    normalize,
 )
-
 
 # --- colours (blue = the parts to look at). Off when output is redirected or NO_COLOR is set. ---
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")

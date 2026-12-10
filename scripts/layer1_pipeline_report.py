@@ -42,6 +42,7 @@ from verdict.layer1_perception.preprocessor import (
     ensure_unique_event_ids,
     group_events,
     load_field_map,
+    load_jsonl,
     load_noise_rules,
     normalize,
 )

@@ -112,4 +112,3 @@ def test_literal_filter_retrieval(store, value):
     expected_id = f"event-{VALUES.index(value)}"
 
     assert result["events"][0]["event_id"] == expected_id
-

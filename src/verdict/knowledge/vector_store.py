@@ -1,23 +1,42 @@
 import os
 import time
+import uuid
 from pathlib import Path
 
 import chromadb
+from dotenv import load_dotenv
 
-DEFAULT_PATH = os.getenv("CHROMA_PATH", "data/chroma")
+from verdict.perception.schemas import FeedbackRecord
+
+load_dotenv()  # so CHROMA_PATH from .env is honoured even if this module is imported first
+
+DEFAULT_PATH = "data/chroma"
+VALID_VERDICTS = ("true_positive", "false_positive", "partial")
+FEEDBACK_CAP = 500  # max chars of any analyst-supplied field stored in the shared store
+
+
+def _clean(text, cap: int = FEEDBACK_CAP) -> str:
+    """One line, capped. Analyst text ends up inside LLM prompts, so keep it small and flat."""
+    return " ".join(str(text).split())[:cap]
 
 
 class VectorStore:
-    """ChromaDB with 3 collections: MITRE ATT&CK, lab context, shared store (analyst feedback)."""
+    """ChromaDB with 3 collections: MITRE ATT&CK, lab context, shared store (analyst feedback).
 
-    def __init__(self, path: str | None = None):
-        Path(path or DEFAULT_PATH).mkdir(parents=True, exist_ok=True)
-        self.db = chromadb.PersistentClient(path=path or DEFAULT_PATH)
+    `embedding_function` is optional. Default = Chroma's built-in MiniLM model (downloaded once,
+    then local). Pass your own for offline/air-gapped runs or fast tests.
+    """
+
+    def __init__(self, path: str | None = None, embedding_function=None):
+        self.path = path or os.getenv("CHROMA_PATH") or DEFAULT_PATH
+        Path(self.path).mkdir(parents=True, exist_ok=True)
+        self.db = chromadb.PersistentClient(path=self.path)
         meta = {"hnsw:space": "cosine"}
-        self.mitre = self.db.get_or_create_collection("mitre_attack", metadata=meta)
-        self.lab = self.db.get_or_create_collection("lab_context", metadata=meta)
-        self.shared = self.db.get_or_create_collection("shared_store", metadata=meta)
-        self._feedback_log = []
+        extra = {"embedding_function": embedding_function} if embedding_function else {}
+        self.mitre = self.db.get_or_create_collection("mitre_attack", metadata=meta, **extra)
+        self.lab = self.db.get_or_create_collection("lab_context", metadata=meta, **extra)
+        self.shared = self.db.get_or_create_collection("shared_store", metadata=meta, **extra)
+        self._feedback_log: list[FeedbackRecord] = []
 
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
@@ -30,11 +49,16 @@ class VectorStore:
 
     @staticmethod
     def query(collection, text: str, k: int) -> dict[str, str]:
-        """Return {id: document} for the k closest documents."""
-        if collection.count() == 0 or not text.strip():
+        """Return {id: document} for the k closest documents (most relevant first)."""
+        if k <= 0 or not text or not text.strip():
             return {}
-        res = collection.query(query_texts=[text], n_results=min(k, collection.count()))
-        return dict(zip(res["ids"][0], res["documents"][0]))
+        count = collection.count()
+        if count == 0:
+            return {}
+        res = collection.query(query_texts=[text], n_results=min(k, count))
+        ids = (res.get("ids") or [[]])[0]
+        docs = (res.get("documents") or [[]])[0]
+        return {i: d for i, d in zip(ids, docs) if d}
 
     def add_feedback(
         self,
@@ -45,48 +69,72 @@ class VectorStore:
         analyst_note: str = "",
     ) -> None:
         """analyst_verdict: 'true_positive' | 'false_positive' | 'partial'. Called by the feedback handler."""
-        from verdict.perception.schemas import FeedbackRecord
-
+        if analyst_verdict not in VALID_VERDICTS:
+            raise ValueError(
+                f"analyst_verdict must be one of {VALID_VERDICTS}, got {analyst_verdict!r}"
+            )
         self.record_feedback(
             FeedbackRecord(
                 incident_id=incident_id,
                 feedback_type="analyst_review",
                 verdict=analyst_verdict,
-                notes=f"{summary}; {analyst_note}" if analyst_note else summary,
+                notes=f"{_clean(summary)}; {_clean(analyst_note)}"
+                if analyst_note
+                else _clean(summary),
                 confirmed_techniques=ttps,
             )
         )
 
-    def record_feedback(self, record) -> None:
+    def record_feedback(self, record: FeedbackRecord) -> None:
         """Persist one feedback record and update local state only after persistence succeeds."""
-        incident_id = record.incident_id.strip()
-        verdict = record.verdict.strip().lower()
+        incident_id = _clean(record.incident_id, 80)
+        verdict = _clean(record.verdict, 80).lower()
         if not incident_id:
             raise ValueError("Feedback incident_id cannot be empty")
         if record.feedback_type not in ("analyst_review", "verification"):
             raise ValueError("Invalid feedback type")
+        if not verdict:
+            raise ValueError("Feedback verdict cannot be empty")
+        if record.feedback_type == "analyst_review" and verdict not in VALID_VERDICTS:
+            raise ValueError(
+                f"analyst_review verdict must be one of {VALID_VERDICTS}, got {verdict!r}"
+            )
 
         techniques = sorted(
-            {str(value).strip().upper() for value in record.confirmed_techniques
-             if isinstance(value, str) and str(value).strip()}
+            {
+                value.strip().upper()
+                for value in record.confirmed_techniques
+                if isinstance(value, str) and value.strip()
+            }
         )
+        base_id = f"FB:{_clean(incident_id, 80)}"
+        existing_ids = set((self.shared.get() or {}).get("ids") or [])
+        feedback_id = (
+            base_id if base_id not in existing_ids else f"{base_id}:{uuid.uuid4().hex}"
+        )
+        feedback_type = record.feedback_type
+        note = _clean(record.notes)
+        reviewer = _clean(record.reviewer, 80)
         self.upsert(
             self.shared,
-            [f"FB:{incident_id}"],
-            [(
-                f"Past incident {incident_id}: {record.notes}\n"
-                f"TTPs: {', '.join(techniques)}\n"
-                f"Feedback type: {record.feedback_type}\n"
-                f"Verdict: {verdict}\n"
-                f"Reviewer: {record.reviewer}"
-            )],
-            [{
-                "incident_id": incident_id,
-                "verdict": verdict,
-                "feedback_type": record.feedback_type,
-                "techniques": ",".join(techniques),
-                "ts": int(time.time()),
-            }],
+            [feedback_id],
+            [
+                (
+                    f"Past incident {incident_id}: {note}\n"
+                    f"TTPs: {', '.join(techniques)}\n"
+                    f"Feedback type: {feedback_type}\n"
+                    f"Verdict: {verdict}; Reviewer: {reviewer}"
+                )
+            ],
+            [
+                {
+                    "incident_id": incident_id,
+                    "verdict": verdict,
+                    "feedback_type": feedback_type,
+                    "techniques": ",".join(techniques),
+                    "ts": int(time.time()),
+                }
+            ],
         )
         self._feedback_log.append(record)
 
@@ -99,7 +147,7 @@ class VectorStore:
         for metadata in metadatas:
             if not isinstance(metadata, dict):
                 continue
-            if metadata.get("verdict", "").strip().lower() != "true_positive":
+            if str(metadata.get("verdict", "")).strip().lower() != "true_positive":
                 continue
             if metadata.get("feedback_type") != "analyst_review":
                 continue
