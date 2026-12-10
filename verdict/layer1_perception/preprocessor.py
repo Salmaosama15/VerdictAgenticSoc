@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+
 import yaml
 
 logger = logging.getLogger("verdict.layer1")
