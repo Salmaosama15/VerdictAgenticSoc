@@ -3,3 +3,4 @@ openai
 chromadb
 python-dotenv
 pyyaml
+streamlit

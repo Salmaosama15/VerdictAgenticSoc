@@ -50,3 +50,11 @@ lab/**/*.dll
 logs/
 docker-compose.override.yml
 ci_dump.txt
+
+# Local development files
+.agents/
+dashboard/app_v3_enriched.py
+dashboard/app_v3_grouping_live.py
+dashboard/app_v3_intent.py
+
+/demo/

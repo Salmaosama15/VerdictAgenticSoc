@@ -116,6 +116,21 @@ class NormalizedEvent:
     tls_sni: Optional[str] = None             # TLS server name (Suricata tls)
     http_host: Optional[str] = None           # HTTP host header (Suricata http)
 
+    process_guid: Optional[str] = None
+    parent_process_guid: Optional[str] = None
+    target_process_guid: Optional[str] = None
+    flow_id: Optional[str] = None
+    flow_interface: Optional[str] = None
+    user_domain: Optional[str] = None
+    logon_id: Optional[str] = None
+    logon_guid: Optional[str] = None
+    target_file_path: Optional[str] = None
+    dns_query_status: Optional[str] = None
+    target_user_name: Optional[str] = None
+    target_user_domain: Optional[str] = None
+    target_logon_id: Optional[str] = None
+    target_logon_guid: Optional[str] = None
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -448,6 +463,7 @@ def normalize(raw: Dict[str, Any], field_map: Optional[Dict[str, Any]] = None) -
             normalization_error=f"normalization_failed:{type(exc).__name__}",
             raw_ref=str(raw_id),
         )
+    _verdict_enrich_event(raw, event)
     return event
 
 
@@ -1050,6 +1066,8 @@ def group_events(
                   entity group is cut into time segments (pause/span/size limits) so a
                   long-running agent does not become one huge group. See _group_by_entities.
     """
+    if mode == "entity" and verdict_grouping_mode() == "v2":
+        return group_events_with_audit(events, noise_events)[0]
     if mode == "entity":
         assign_process_instances(events)
     non_noise = [e for e in events if not e.is_noise and e.ts]
@@ -1109,3 +1127,313 @@ def run_pipeline(
         )
         return normalized, groups, stats
     return normalized, groups
+
+# BEGIN VERDICT NORMALIZATION FIELDS
+"""Add observed correlation fields; no inference, no ground truth, no network calls."""
+import ipaddress as _verdict_ipaddress
+import re as _verdict_re
+import uuid as _verdict_uuid
+_verdict_EXTRA_FIELDS = ('process_guid', 'parent_process_guid', 'target_process_guid', 'flow_id', 'flow_interface', 'user_domain', 'logon_id', 'logon_guid', 'target_file_path', 'dns_query_status', 'target_user_name', 'target_user_domain', 'target_logon_id', 'target_logon_guid')
+
+def _verdict_text(x):
+    return str(x).strip() if isinstance(x, (str, int)) and (not isinstance(x, bool)) and (str(x).strip() not in ('', '-')) else None
+
+def _verdict_guid(x):
+    try:
+        g = _verdict_uuid.UUID(str(x).strip('{}'))
+        return str(g) if g.int else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+def _verdict_ip(x):
+    try:
+        return str(_verdict_ipaddress.ip_address(x)) if x else None
+    except (ValueError, TypeError):
+        return None
+
+def _verdict_port(x):
+    try:
+        n = int(x)
+        return n if 0 < n <= 65535 else None
+    except (ValueError, TypeError):
+        return None
+
+def _verdict_extract(raw, source_type, event_kind):
+    d = raw.get('data') or {}
+    d = d if isinstance(d, dict) else {}
+    w = d.get('win') or {}
+    w = w if isinstance(w, dict) else {}
+    e = w.get('eventdata') or {}
+    e = e if isinstance(e, dict) else {}
+    out = {}
+    if source_type == 'wazuh_sysmon':
+        out.update(process_guid=_verdict_guid(e.get('processGuid') or e.get('sourceProcessGuid')), parent_process_guid=_verdict_guid(e.get('parentProcessGuid')), target_process_guid=_verdict_guid(e.get('targetProcessGuid')), logon_guid=_verdict_guid(e.get('logonGuid')), logon_id=_verdict_text(e.get('logonId')), target_file_path=_verdict_text(e.get('targetFilename')), dns_query_status=_verdict_text(e.get('queryStatus')))
+        u = _verdict_text(e.get('user'))
+        if u and '\\' in u:
+            out['user_domain'] = u.rsplit('\\', 1)[0].casefold()
+        if event_kind == 'network_connection':
+            out.update(src_ip=_verdict_ip(e.get('sourceIp')), dest_ip=_verdict_ip(e.get('destinationIp')), src_port=_verdict_port(e.get('sourcePort')), dest_port=_verdict_port(e.get('destinationPort')), protocol=(_verdict_text(e.get('protocol')) or '').lower() or None)
+        if event_kind == 'dns_query':
+            out['dns_query'] = _verdict_text(e.get('queryName'))
+    elif source_type == 'wazuh_security':
+        out.update(user_domain=_verdict_text(e.get('subjectDomainName')), logon_id=_verdict_text(e.get('subjectLogonId')), target_user_name=_verdict_text(e.get('targetUserName')), target_user_domain=_verdict_text(e.get('targetDomainName')), target_logon_id=_verdict_text(e.get('targetLogonId')))
+        if event_kind in ('logon', 'logon_failure', 'logoff', 'special_privileges'):
+            out['target_logon_guid'] = _verdict_guid(e.get('logonGuid'))
+        else:
+            out['logon_guid'] = _verdict_guid(e.get('logonGuid'))
+        if event_kind == 'process_terminate':
+            try:
+                out['process_id'] = int(str(e.get('processId')), 0)
+            except (ValueError, TypeError):
+                pass
+            out['process_name'] = _verdict_text(e.get('processName'))
+    elif source_type == 'suricata':
+        out.update(flow_id=_verdict_text(d.get('flow_id')), flow_interface=_verdict_text(d.get('in_iface')))
+    return {k: v for k, v in out.items() if v is not None}
+
+def _verdict_enrich_event(raw, event):
+    for k, v in _verdict_extract(raw, event.source_type, event.event_kind).items():
+        if getattr(event, k, None) is None:
+            setattr(event, k, v)
+    return event
+# END VERDICT NORMALIZATION FIELDS
+
+def verdict_grouping_mode():
+    import os
+    mode = os.environ.get("VERDICT_GROUPING_MODE", "legacy")
+    if mode not in ("legacy", "v2"):
+        raise ValueError("Invalid VERDICT_GROUPING_MODE")
+    return mode
+
+# BEGIN VERDICT GROUPING V2
+# Entity grouping only. Legacy grouping and noise classification stay unchanged.
+def group_events_with_audit(events, noise_events=None):
+    """Return (IncidentGroup list, evaluation audit). Never infer a link from time alone."""
+    from collections import defaultdict, Counter
+    import bisect
+    import ipaddress
+    import json
+    import logging
+    from datetime import datetime, timezone
+    import hashlib
+
+    def stamp(e):
+        try:
+            dt = datetime.fromisoformat(e.ts)
+            return dt.astimezone(timezone.utc).timestamp() if dt.tzinfo is not None else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    def digest(ids):
+        return hashlib.sha256(','.join(sorted(ids)).encode()).hexdigest()[:12]
+
+    def name(value):
+        return (value or '').replace('\\', '/').split('/')[-1].casefold()
+
+    def key(e):
+        # At an equal timestamp, start before activity and termination after activity.
+        rank = {'process_create': 0, 'process_terminate': 2}.get(e.event_kind, 1)
+        return stamp(e), rank, e.event_id
+
+    all_events = list(events)
+    ids = [e.event_id for e in all_events]
+    if len(set(ids)) != len(ids):
+        raise ValueError('Grouping requires unique event IDs')
+    valid = sorted((e for e in all_events if stamp(e) is not None), key=key)
+    rows = sorted((e for e in valid if not e.is_noise), key=lambda e: (stamp(e), e.event_id))
+    missing = sorted(e.event_id for e in all_events if not e.is_noise and stamp(e) is None)
+    if missing:
+        logging.getLogger('verdict.layer1').warning('%d non-noise events excluded from grouping due to missing/invalid UTC timestamps; retained in normalized events', len(missing))
+    pos = {e.event_id: i for i, e in enumerate(rows)}
+    times = [stamp(e) for e in rows]
+    uf = _UnionFind(len(rows))
+    edges = []
+
+    def link(a, b, reason, strength='strong'):
+        if a != b:
+            uf.union(a, b)
+            edges.append({'source_event_id': rows[a].event_id, 'target_event_id': rows[b].event_id,
+                          'relationship': reason, 'strength': strength})
+
+    # Use recorded process starts/ends, including noise records as identity context.
+    # Noise records never become group members. Do not guess missing process starts.
+    active = {}
+    assignments = {}
+    parents = {}
+    ambiguous = set()
+    for e in valid:
+        if not e.host or e.process_id is None:
+            continue
+        pkey = (e.host, e.process_id)
+        t = stamp(e)
+        previous = active.get(pkey)
+        if e.event_kind == 'process_create':
+            # Duplicate observations are accepted only across distinct known providers,
+            # with a matching nonempty executable and command line, within 1.5 seconds.
+            twin = (previous is not None and t - previous[1] < 1.5
+                    and {e.source_type, previous[2].source_type} == {'wazuh_sysmon', 'wazuh_security'}
+                    and e.process_name and previous[2].process_name
+                    and e.process_name.casefold() == previous[2].process_name.casefold()
+                    and e.command_line and e.command_line == previous[2].command_line)
+            if not twin:
+                if previous is not None and previous[1] == t:
+                    ambiguous.add(previous[0])
+                    ambiguous.add(e.event_id)
+                previous = (e.event_id, t, e)
+                active[pkey] = previous
+            if e.parent_process_id is not None and e.parent_process_id != e.process_id:
+                parent = active.get((e.host, e.parent_process_id))
+                if parent and stamp(parent[2]) < t and name(e.parent_process_name) and name(e.parent_process_name) == name(parent[2].process_name) and name(e.parent_process_name) not in GENERIC_PARENTS:
+                    parents[e.event_id] = parent[0]
+        if previous is not None:
+            # A conflicting recorded image is evidence against this PID attribution.
+            if not (e.process_name and previous[2].process_name and name(e.process_name) != name(previous[2].process_name)):
+                assignments[e.event_id] = previous[0]
+        if e.event_kind == 'process_terminate':
+            # Conservative: close even when the termination image is unavailable.
+            active.pop(pkey, None)
+
+    instances = defaultdict(list)
+    for e in rows:
+        inst = assignments.get(e.event_id)
+        if inst is not None and inst not in ambiguous:
+            instances[inst].append(pos[e.event_id])
+    for members in instances.values():
+        for a, b in zip(members, members[1:]):
+            link(a, b, 'observed_process_lifetime')
+    for e in rows:
+        parent = parents.get(e.event_id)
+        child = assignments.get(e.event_id)
+        if parent in instances and child in instances and parent != child:
+            # Require a recorded parent start and actual non-noise parent evidence.
+            link(pos[e.event_id], instances[parent][0], 'observed_parent_child')
+
+    def flow_key(e):
+        # A complete tuple is required; a shared IP/user or a close timestamp is not enough.
+        if not e.host or not e.src_ip or not e.dest_ip or not e.protocol:
+            return None
+        if not isinstance(e.src_port, int) or not isinstance(e.dest_port, int) or not (0 < e.src_port <= 65535 and 0 < e.dest_port <= 65535):
+            return None
+        protocol = str(e.protocol).casefold()
+        if protocol not in {'tcp', 'udp', '6', '17'}:
+            return None
+        protocol = {'6': 'tcp', '17': 'udp'}.get(protocol, protocol)
+        try:
+            a, b = ipaddress.ip_address(e.src_ip), ipaddress.ip_address(e.dest_ip)
+            if any(x.is_unspecified or x.is_multicast or x.is_loopback for x in (a, b)):
+                return None
+        except ValueError:
+            return None
+        # Bidirectional flow identity within a single reported host. Not host ownership proof.
+        return (e.host, protocol, tuple(sorted(((str(a), e.src_port), (str(b), e.dest_port)))))
+
+    process_network = defaultdict(list)
+    network_orphans = defaultdict(list)
+    for i, e in enumerate(rows):
+        if e.event_kind not in {'network_connection', 'flow', 'dns', 'dns_query', 'tls', 'http', 'alert', 'fileinfo'}:
+            continue
+        fk = flow_key(e)
+        if fk is None:
+            continue
+        if e.process_id is not None and assignments.get(e.event_id) in instances and e.event_kind == 'network_connection':
+            process_network[fk].append(i)
+        elif e.process_id is None and e.source_type == 'suricata':
+            network_orphans[fk].append(i)
+
+    # Associate only if a complete flow tuple and close time point to one process component.
+    # Never let network orphans bridge different process components.
+    for fk, orphans in network_orphans.items():
+        candidates = process_network.get(fk, [])
+        ct = [times[i] for i in candidates]
+        unattached = []
+        for i in orphans:
+            lo = bisect.bisect_left(ct, times[i] - ORPHAN_ATTACH_SECONDS)
+            hi = bisect.bisect_right(ct, times[i] + ORPHAN_ATTACH_SECONDS)
+            matching = candidates[lo:hi]
+            if matching and len({uf.find(j) for j in matching}) == 1:
+                j = min(matching, key=lambda j: (abs(times[j] - times[i]), rows[j].event_id))
+                link(i, j, 'corroborated_network_tuple', 'moderate')
+            elif not matching:
+                unattached.append(i)
+            # Ambiguous matches remain separate rather than selecting a random process.
+        # Same complete tuple + bounded gap is provisional network context, not an attack label.
+        for a, b in zip(unattached, unattached[1:]):
+            if times[b] - times[a] <= ORPHAN_RUN_GAP_SECONDS:
+                link(a, b, 'same_network_tuple_within_window', 'moderate')
+
+    components = defaultdict(list)
+    for i in range(len(rows)):
+        components[uf.find(i)].append(i)
+    edge_by_root = defaultdict(list)
+    for edge in edges:
+        edge_by_root[uf.find(pos[edge['source_event_id']])].append(edge)
+    noise_by_host = defaultdict(list)
+    for e in (noise_events if noise_events is not None else all_events):
+        if e.is_noise and e.host and stamp(e) is not None:
+            noise_by_host[e.host].append((stamp(e), e.event_id))
+    for h in noise_by_host:
+        noise_by_host[h] = sorted(set(noise_by_host[h]))
+    noise_times = {h: [t for t, _ in pairs] for h, pairs in noise_by_host.items()}
+
+    groups, cluster_audit = [], []
+    for root, members in components.items():
+        segments = []
+        current, reason = [], None
+        for i in members:
+            reasons = []
+            if current:
+                if times[i] - times[current[-1]] > GROUP_SPLIT_GAP_SECONDS:
+                    reasons.append('max_pause')
+                if times[i] - times[current[0]] > GROUP_MAX_SPAN_SECONDS:
+                    reasons.append('max_span')
+                if len(current) >= GROUP_MAX_EVENTS:
+                    reasons.append('max_event_count')
+            if reasons:
+                segments.append((current, reason))
+                current, reason = [], reasons
+            current.append(i)
+        if current:
+            segments.append((current, reason))
+        cluster_id = digest([rows[i].event_id for i in members])
+        event_to_group = {}
+        segment_audit = []
+        for index, (segment, reasons) in enumerate(segments):
+            evs = [rows[i] for i in segment]
+            event_ids = [e.event_id for e in evs]
+            gid = digest(event_ids)
+            event_to_group.update((eid, gid) for eid in event_ids)
+            hosts = sorted({e.host for e in evs if e.host})
+            nearby = []
+            for h in hosts:
+                t = noise_times.get(h, [])
+                a = bisect.bisect_left(t, times[segment[0]])
+                b = bisect.bisect_right(t, times[segment[-1]])
+                nearby.extend(eid for _, eid in noise_by_host.get(h, [])[a:b])
+            groups.append(IncidentGroup(group_id=gid, hosts=hosts, start_ts=evs[0].ts, end_ts=evs[-1].ts,
+                event_ids=event_ids, shared_entities={'users': sorted({e.user for e in evs if e.user}),
+                'ips': sorted({ip for e in evs for ip in (e.src_ip, e.dest_ip) if ip})},
+                group_reason='evidence_relationships' + ('+time_segmented' if len(segments) > 1 else ''),
+                counts={'event_count': len(event_ids)}, nearby_noise_event_ids=nearby))
+            segment_audit.append({'group_id': gid, 'segment_index': index, 'split_reason': reasons or [],
+                'event_count': len(event_ids), 'duration_seconds': times[segment[-1]] - times[segment[0]],
+                'max_internal_gap': max((times[b]-times[a] for a,b in zip(segment,segment[1:])), default=0),
+                'related_group_ids': []})
+        related = defaultdict(set)
+        cuts = []
+        for edge in edge_by_root[root]:
+            a, b = event_to_group[edge['source_event_id']], event_to_group[edge['target_event_id']]
+            if a != b:
+                related[a].add(b); related[b].add(a)
+                cuts.append(edge)
+        for seg in segment_audit:
+            seg['related_group_ids'] = sorted(related[seg['group_id']])
+        cluster_audit.append({'cluster_id': cluster_id, 'segments': segment_audit,
+                              'relationship_edges': edge_by_root[root], 'cut_edges': cuts})
+    groups.sort(key=lambda g: (datetime.fromisoformat(g.start_ts).timestamp(), g.group_id))
+    return groups, {'schema_version': 1, 'algorithm': 'entity_v2', 'input_event_count': len(all_events),
+        'grouped_event_count': len(rows), 'ungrouped_invalid_timestamp_ids': missing,
+        'noise_event_count': sum(bool(e.is_noise) for e in all_events),
+        'original_cluster_count': len(components), 'group_count': len(groups),
+        'relationship_counts': dict(Counter(e['relationship'] for e in edges)),
+        'clusters': cluster_audit}
+# END VERDICT GROUPING V2

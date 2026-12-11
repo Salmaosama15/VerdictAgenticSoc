@@ -158,11 +158,13 @@ class EvidenceCollector:
                 for host in mapped_hosts:
                     self.inventory.register_alias(host, alias)
 
+    MAX_INITIAL_EVIDENCE = 500
+
     def _prepare_initial_events(self, events):
         """Accept already-ingested raw evidence only from a trusted incident caller."""
         seeds = {}
         for count, event in enumerate(events, start=1):
-            if count > MAX_ROWS:
+            if count > self.MAX_INITIAL_EVIDENCE:
                 raise QueryGuardError("Initial evidence exceeds seed limit")
             if not isinstance(event, dict):
                 raise QueryGuardError("Invalid initial evidence row")
