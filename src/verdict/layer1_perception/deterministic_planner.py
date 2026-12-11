@@ -10,7 +10,7 @@ RULES = (
     (
         (
             r"\b(process(?:es)?|parent process|child process|"
-            r"command lines?|4688)\b"
+            r"command[- ]lines?|4688)\b"
         ),
         (
             "sysmon_process_creation",

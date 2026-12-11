@@ -97,3 +97,10 @@ def test_only_approved_queries():
 
     assert len(result) == 6
     assert set(result) <= set(LIBRARY)
+
+def test_command_line_hyphen_variants():
+    plain = select_queries("Need command line evidence")
+    hyphenated = select_queries("Need command-line evidence")
+
+    assert plain == hyphenated
+    assert "sysmon_process_creation" in hyphenated
