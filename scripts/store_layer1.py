@@ -20,11 +20,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from verdict.layer1_perception.preprocessor import load_jsonl, run_pipeline  # noqa: E402
-from verdict.layer1_perception.store import save_layer1  # noqa: E402
+from verdict.layer1_perception.preprocessor import load_jsonl, run_pipeline
+from verdict.layer1_perception.store import save_layer1
 
 try:   # optional: gives each row the collector's permanent id so it can be joined to raw_events
-    from verdict.layer1_perception.collector import make_event  # noqa: E402
+    from verdict.layer1_perception.collector import make_event
 except ModuleNotFoundError:
     make_event = None
 

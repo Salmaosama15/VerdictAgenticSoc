@@ -3,9 +3,9 @@ import os
 import re
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
-from verdict.common.scrub import scrub
+from verdict.common.scrub import Pseudonymizer, scrub
 
 load_dotenv()
 
@@ -30,11 +30,24 @@ class LLMConfigError(RuntimeError):
     """Raised when an LLM provider cannot be configured safely."""
 
 
+class LLMProviderError(RuntimeError):
+    """Raised for network or provider failures, without exposing provider response bodies."""
+
+
+class LLMResponseError(RuntimeError):
+    """Raised when the provider fails to return a JSON object after retries."""
+
+
+class _InvalidLLMJSON(ValueError):
+    """ValueError subtype so the client can retry malformed and non-object JSON."""
+
+
 class LLMClient:
     """Provider-agnostic client. Switch models with env vars only."""
 
     def __init__(self, layer: str | None = None):
         self.layer = layer
+        self.pseudonymizer = Pseudonymizer()
         self.usage = {
             "calls": 0,
             "prompt_tokens": 0,
@@ -72,8 +85,10 @@ class LLMClient:
         self.usage["completion_tokens"] += self._usage_value(usage, "completion_tokens")
 
     def chat_json(self, system: str, user: str, retries: int = 2) -> dict:
-        if self.external:  # scrub only when data leaves the machine
-            system, user = scrub(system), scrub(user)
+        system, user = scrub(system), scrub(user)
+        if self.external:
+            system = self.pseudonymizer.pseudonymize(system)
+            user = self.pseudonymizer.pseudonymize(user)
         last_err = None
         for _ in range(retries + 1):
             kwargs = {
@@ -88,20 +103,35 @@ class LLMClient:
                 kwargs["response_format"] = {
                     "type": "json_object"
                 }  # prompt must contain the word JSON
-            resp = self.client.chat.completions.create(**kwargs)
+            try:
+                resp = self.client.chat.completions.create(**kwargs)
+            except (
+                APIConnectionError,
+                APIStatusError,
+                APITimeoutError,
+                TimeoutError,
+                ConnectionError,
+            ) as exc:
+                raise LLMProviderError("LLM provider request failed") from exc
             self._record_usage(resp)
             try:
-                return self._parse(resp.choices[0].message.content)
+                parsed = self._parse(resp.choices[0].message.content)
+                if self.external:
+                    return self.pseudonymizer.restore_value(parsed)
+                return parsed
             except ValueError as e:
                 last_err = e
                 user += "\n\nYour last reply was not valid JSON. Return ONLY one JSON object."
-        raise RuntimeError(f"LLM returned invalid JSON after retries: {last_err}")
+        raise LLMResponseError("LLM returned invalid JSON after retries") from last_err
 
     @staticmethod
-    def _parse(text: str) -> dict:
+    def _parse(text: str) -> dict[str, object]:
         text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
         text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
         except json.JSONDecodeError as e:
             raise ValueError(str(e))
+        if not isinstance(parsed, dict):
+            raise _InvalidLLMJSON("LLM response must be a JSON object")
+        return parsed

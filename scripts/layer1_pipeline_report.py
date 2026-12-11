@@ -31,6 +31,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from verdict.layer1_perception.preprocessor import load_jsonl
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 

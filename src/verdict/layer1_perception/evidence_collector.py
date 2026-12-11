@@ -4,6 +4,7 @@ import sqlite3
 from copy import deepcopy
 from datetime import datetime, timedelta
 
+from verdict.common.scrub import exception_audit
 from verdict.layer1_perception.cross_host import (
     HostInventory,
     authentication_context,
@@ -253,15 +254,24 @@ class EvidenceCollector:
             approved = self.guard.check(request)
         except QueryGuardError as exc:
             # StrictQueryGuard emits fixed validation messages, not query payloads.
+            error_details = exception_audit(exc)
             index = self._record(gap_id, iteration, method, "query_rejected",
-                                 rejection_reason=str(exc), **details)
+                                 rejection_reason=error_details["error_message"],
+                                 **error_details, **details)
             return False, None, index
         try:
             # IDs alone are not sufficient: their payload may still be needed for context.
             known = self.initial_evidence.keys() | self.retrieved_evidence.keys()
             result = self.store.retrieve(approved, known_event_ids=known)
-        except (QueryGuardError, sqlite3.Error):
-            index = self._record(gap_id, iteration, method, "retrieval_error", **details)
+        except (QueryGuardError, sqlite3.Error) as exc:
+            index = self._record(
+                gap_id,
+                iteration,
+                method,
+                "retrieval_error",
+                **exception_audit(exc),
+                **details,
+            )
             return False, approved, index
 
         events = result["events"]

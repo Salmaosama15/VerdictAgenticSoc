@@ -143,6 +143,44 @@ def test_pipeline_fetcher_exception_is_fail_closed() -> None:
     )
 
 
+@pytest.mark.parametrize("invalid_result", [None, "not-a-mapping"])
+def test_pipeline_non_mapping_fetch_results_fail_closed(invalid_result) -> None:
+    output = PerceptionPipeline(
+        evidence_fetcher=StubFetcher([invalid_result]),
+    ).run(make_incident([ev("initial", at(0))], gaps=["Need corroborating evidence"]))
+
+    failure = next(
+        entry for entry in output.audit_trail if entry["step"] == "evidence_fetch_error"
+    )
+    assert output.evidence_sufficient is False
+    assert failure["metadata"]["error_type"] == "TypeError"
+    assert output.declared_uncertainties
+
+
+def test_pipeline_drops_wrong_typed_fetch_fields_and_audits_counts() -> None:
+    output = PerceptionPipeline(
+        evidence_fetcher=StubFetcher(
+            [
+                {
+                    "new_events": [ev("valid", at(1)), "not-an-event"],
+                    "remaining_missing_evidence": "not-a-list",
+                }
+            ]
+        ),
+    ).run(make_incident([ev("initial", at(0))], gaps=["Need corroborating evidence"]))
+
+    validation = next(
+        entry for entry in output.audit_trail
+        if entry["step"] == "fetch_result_validation"
+    )
+    assert validation["metadata"]["rejected_fields"] == {
+        "new_events": 1,
+        "remaining_missing_evidence": 1,
+    }
+    assert [entry.event_ids[0] for entry in output.timeline] == ["initial", "valid"]
+    assert output.evidence_sufficient is False
+
+
 def endless_new_events(i: int, hosts: list[str], missing: list[str]) -> dict[str, Any]:
     """Always returns a fresh event but never resolves any gap (exercises the hard limit)."""
     return {"new_events": [ev(f"loop-{i}", at(60 * i), host=hosts[0])],
@@ -663,10 +701,70 @@ def test_strict_grounding_requires_matching_technique_tag() -> None:
     assert only_benign.ttp_matches == [] and only_benign.dropped_ungrounded_ttp_count == 1
 
 
-def test_noise_flagged_events_can_still_ground_ttps_current_behavior() -> None:
-    """Characterization: is_benign_noise is informational only; it does not block grounding."""
-    r = build_profile([ev("n1", at(1), technique="T1059", is_noise=True)], ["T1059"])
-    assert [m.supporting_event_ids for m in r.ttp_matches] == [["n1"]]
+def test_noise_only_support_is_excluded_and_reported_by_default() -> None:
+    profile = build_profile([ev("n1", at(1), technique="T1059", is_noise=True)], ["T1059"])
+
+    assert profile.ttp_matches == []
+    assert profile.excluded_noise_support_count == 1
+    assert profile.noise_only_techniques == ["T1059"]
+    assert profile.timeline[0].is_benign_noise is True
+
+
+def test_noise_support_can_be_explicitly_enabled() -> None:
+    profile = build_profile(
+        [ev("n1", at(1), technique="T1059", is_noise=True)],
+        ["T1059"],
+        allow_noise_grounding=True,
+    )
+
+    assert [match.supporting_event_ids for match in profile.ttp_matches] == [["n1"]]
+    assert profile.excluded_noise_support_count == 0
+
+
+def test_mixed_noise_and_clean_support_keeps_only_clean_event_ids() -> None:
+    events = [
+        ev("noise", at(1), technique="T1059", is_noise=True),
+        ev("clean", at(2), technique="T1059"),
+    ]
+    profile = build_profile(
+        events,
+        [{"technique_id": "T1059", "supporting_event_ids": ["noise", "clean"]}],
+        strict_technique_grounding=True,
+    )
+
+    assert profile.ttp_matches[0].supporting_event_ids == ["clean"]
+    assert profile.excluded_noise_support_count == 1
+
+
+def test_tag_fallback_does_not_restore_noise_support() -> None:
+    events = [
+        ev("noise", at(1), technique="T1059", is_noise=True),
+        ev("clean", at(2), technique="T1059"),
+    ]
+    profile = build_profile(events, ["T1059"])
+
+    assert profile.ttp_matches[0].supporting_event_ids == ["clean"]
+    assert profile.excluded_noise_support_count == 1
+
+
+def test_noise_only_hint_adds_pipeline_uncertainty_and_audit_count() -> None:
+    output = PerceptionPipeline(strict_technique_grounding=True).run(
+        make_incident(
+            [ev("noise", at(1), technique="T1059", is_noise=True)],
+            hints=["T1059"],
+        )
+    )
+    profiling = next(
+        entry["metadata"]
+        for entry in output.audit_trail
+        if entry["step"] == "apt_profiling_complete"
+    )
+
+    assert output.ttp_matches == []
+    assert output.timeline[0].is_benign_noise is True
+    assert any("T1059" in uncertainty and "flagged as noise" in uncertainty
+               for uncertainty in output.declared_uncertainties)
+    assert profiling["excluded_noise_support_count"] == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -694,9 +792,12 @@ def test_output_contract_and_handoff_fields() -> None:
     assert isinstance(out, PerceptionOutput)
     required = {"incident_id", "hosts", "summary", "timeline", "ttp_matches", "evidence_sufficient",
                 "iterations_used", "max_iterations", "declared_uncertainties", "candidate_controls",
-                "controls_clear", "route_to", "audit_trail", "context_refs", "prior_confirmed_techniques"}
+                "controls_clear", "route_to", "audit_trail", "context_refs",
+                "prior_confirmed_techniques", "clarity_confidence", "clarity_components"}
     assert required <= {f.name for f in dataclasses.fields(out)}
-    assert (out.incident_id, out.summary, out.hosts, out.context_refs) == ("inc-1", "S", ["win1"], ["r1"])
+    assert (out.incident_id, out.hosts, out.context_refs) == ("inc-1", ["win1"], ["r1"])
+    assert out.summary.startswith("S Grounded ATT&CK matches:")
+    assert 0.0 <= out.clarity_confidence <= 1.0
     assert out.route_to == "layer_3" and out.controls_clear is True
     assert out.prior_confirmed_techniques == []
 
@@ -707,7 +808,8 @@ def test_empty_incident_defaults() -> None:
     assert out.timeline == [] and out.ttp_matches == []
     assert out.evidence_sufficient is True
     assert out.route_to == "layer_2"
-    assert steps(out) == ["perception_start", "sufficiency_check", "apt_profiling_complete", "routing_decision"]
+    assert steps(out) == ["perception_start", "sufficiency_check", "apt_profiling_complete",
+                          "clarity_confidence_computed", "routing_decision"]
 
 
 def test_hosts_and_refs_are_cleaned_and_deduped_order_preserved() -> None:
@@ -816,7 +918,8 @@ def test_stalled_fetcher_stops_early_and_declares_stall() -> None:
     assert "stalled" in out.declared_uncertainties[0] and "need logs" in out.declared_uncertainties[0]
     assert out.route_to == "layer_2"
     assert steps(out) == ["perception_start", "sufficiency_check", "adaptive_evidence_fetched",
-                          "sufficiency_check", "apt_profiling_complete", "routing_decision"]
+                          "sufficiency_check", "apt_profiling_complete",
+                          "clarity_confidence_computed", "routing_decision"]
 
 
 def test_fetcher_returning_none_is_treated_as_stall() -> None:
@@ -843,7 +946,8 @@ def test_no_fetcher_with_gaps_declares_stall_without_iterating() -> None:
     assert out.iterations_used == 0 and out.evidence_sufficient is False
     assert "stalled" in out.declared_uncertainties[0]
     assert steps(out) == ["perception_start", "sufficiency_check", "evidence_fetch_skipped",
-                          "sufficiency_check", "apt_profiling_complete", "routing_decision"]
+                          "sufficiency_check", "apt_profiling_complete",
+                          "clarity_confidence_computed", "routing_decision"]
 
 
 def test_no_fetcher_and_zero_max_iterations_reports_limit() -> None:
@@ -886,11 +990,88 @@ def test_fetcher_updates_hosts_refs_hints_and_controls() -> None:
     assert out.route_to == "layer_3"
 
 
+def test_new_event_technique_tags_are_merged_as_grounded_hints() -> None:
+    fetched = {
+        "new_events": [ev("new-ttp", at(5), technique="T1003.001")],
+        "remaining_missing_evidence": [],
+    }
+    out = PerceptionPipeline(
+        evidence_fetcher=StubFetcher([fetched]),
+        strict_technique_grounding=True,
+    ).run(make_incident([ev("initial", at(0))], gaps=["Need more evidence"]))
+
+    assert [(match.technique_id, match.supporting_event_ids) for match in out.ttp_matches] == [
+        ("T1003.001", ["new-ttp"])
+    ]
+    assert "Grounded ATT&CK" in out.summary
+    assert 0.0 <= out.clarity_confidence <= 1.0
+    assert set(out.clarity_components) == {
+        "evidence_coverage",
+        "ttp_grounding",
+        "gap_completion",
+    }
+    assert any(entry["step"] == "event_technique_hints_merged" for entry in out.audit_trail)
+
+
+def test_generated_controls_target_hosts_of_supporting_events() -> None:
+    incident = make_incident(
+        [
+            ev("host-a-event", at(0), host="host-a", technique="T1059"),
+            ev("host-b-event", at(1), host="host-b", technique="T1059"),
+        ],
+        hosts=["host-a", "host-b", "unrelated-host"],
+        hints=[
+            {
+                "technique_id": "T1059",
+                "supporting_event_ids": ["host-a-event", "host-b-event"],
+            }
+        ],
+    )
+
+    output = PerceptionPipeline(
+        strict_technique_grounding=True,
+        generate_candidate_controls=True,
+    ).run(incident)
+
+    assert {
+        control.target_host for control in output.candidate_controls
+    } == {"host-a", "host-b"}
+    assert {
+        control.control_id for control in output.candidate_controls
+    } == {"C-T1059-host-a", "C-T1059-host-b"}
+    assert output.route_to == "layer_3"
+
+
+def test_clarity_confidence_reflects_grounding_and_unresolved_gaps() -> None:
+    event = ev("grounded", at(0), technique="T1059")
+    clear = PerceptionPipeline(strict_technique_grounding=True).run(
+        make_incident([event], hints=["T1059"])
+    )
+    unresolved = PerceptionPipeline(
+        max_iterations=0,
+        strict_technique_grounding=True,
+    ).run(make_incident([event], hints=["T1059"], gaps=["Need corroborating logs"]))
+
+    assert clear.clarity_confidence == 1.0
+    assert clear.clarity_components == {
+        "evidence_coverage": 1.0,
+        "ttp_grounding": 1.0,
+        "gap_completion": 1.0,
+    }
+    assert unresolved.clarity_confidence == pytest.approx(2 / 3)
+    assert unresolved.clarity_components == {
+        "evidence_coverage": 1.0,
+        "ttp_grounding": 1.0,
+        "gap_completion": 0.0,
+    }
+
+
 def test_audit_trail_is_ordered_json_serializable_and_timestamped() -> None:
     fetcher = StubFetcher([{"new_events": [ev("n1", at(1))], "remaining_missing_evidence": []}])
     out = PerceptionPipeline(evidence_fetcher=fetcher).run(make_incident([ev("e0", at(0))], gaps=["g"]))
     assert steps(out) == ["perception_start", "sufficiency_check", "adaptive_evidence_fetched",
-                          "sufficiency_check", "apt_profiling_complete", "routing_decision"]
+                          "sufficiency_check", "apt_profiling_complete",
+                          "clarity_confidence_computed", "routing_decision"]
     json.dumps(out.audit_trail)
     stamps = [parse_timestamp(a["timestamp"]) for a in out.audit_trail]
     assert all(s.utcoffset() == timedelta(0) for s in stamps) and stamps == sorted(stamps)
@@ -948,6 +1129,29 @@ def test_apply_feedback_persists_both_feedback_types_in_order() -> None:
     v = FeedbackRecord("inc-1", "verification", "applied_ok", "isolation verified", approved_controls=["C-1"])
     assert pipe.apply_feedback(a) is a and pipe.apply_feedback(v) is v
     assert store.records == [a, v] and pipe.recorded_feedback == [a, v]
+
+
+def test_shared_store_reads_and_feedback_persistence_are_audited() -> None:
+    store = ReaderStore(records=[
+        FeedbackRecord("inc-1", "analyst_review", "true_positive", "confirmed",
+                       confirmed_techniques=["T1059"])
+    ])
+    pipe = PerceptionPipeline(shared_store=store)
+    output = pipe.run(make_incident([ev("e1", at(1))]))
+
+    read_audit = next(entry for entry in output.audit_trail
+                      if entry["step"] == "shared_store_read")
+    assert read_audit["metadata"] == {
+        "status": "success",
+        "confirmed_technique_count": 1,
+        "error_type": None,
+        "incident_id": "inc-1",
+    }
+
+    feedback = FeedbackRecord("inc-1", "analyst_review", "true_positive", "confirmed")
+    pipe.apply_feedback(feedback)
+    assert output.audit_trail[-1]["step"] == "feedback_persistence"
+    assert output.audit_trail[-1]["metadata"]["status"] == "persisted"
 
 
 def test_apply_feedback_without_store_only_logs() -> None:
@@ -1097,7 +1301,10 @@ def test_scenario_dapt2020_gap_resolved_grounds_previously_ungrounded_ttp() -> N
     assert out.iterations_used == 2 and out.evidence_sufficient is True
     assert out.hosts == ["app-server-1", "db-1"]
     assert [e.event_ids[0] for e in out.timeline] == ["dapt-1", "dapt-2", "dapt-3", "dapt-exfil"]
-    assert [(m.technique_id, m.supporting_event_ids) for m in out.ttp_matches] == [("T1041", ["dapt-exfil"])]
+    assert [(m.technique_id, m.supporting_event_ids) for m in out.ttp_matches] == [
+        ("T1041", ["dapt-exfil"]),
+        ("T1071", ["dapt-3"]),
+    ]
     assert out.route_to == "layer_3"
 
 

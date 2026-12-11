@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from verdict.common.llm_client import LLMClient, LLMConfigError
+from verdict.common.llm_client import LLMClient, LLMConfigError, LLMProviderError
 
 
 def test_parse_plain_json():
@@ -12,6 +12,11 @@ def test_parse_plain_json():
 def test_parse_code_fence_and_think():
     text = '<think>hmm</think>\n```json\n{"ok": true}\n```'
     assert LLMClient._parse(text) == {"ok": True}
+
+
+def test_parse_rejects_non_object_json():
+    with pytest.raises(ValueError, match="JSON object"):
+        LLMClient._parse('["not", "an", "object"]')
 
 
 def test_layer_argument_is_compatible(monkeypatch):
@@ -60,3 +65,19 @@ def test_usage_tracks_api_response(monkeypatch):
     client = LLMClient(layer="L1")
     assert client.chat_json("system", "user") == {"ok": True}
     assert client.usage == {"calls": 1, "prompt_tokens": 12, "completion_tokens": 7}
+
+
+def test_provider_timeout_is_narrowly_wrapped(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+
+    class Completions:
+        def create(self, **_kwargs):
+            raise TimeoutError("password=secret provider detail")
+
+    client_api = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    monkeypatch.setattr("verdict.common.llm_client.OpenAI", lambda **_kwargs: client_api)
+    client = LLMClient()
+
+    with pytest.raises(LLMProviderError, match="provider request failed"):
+        client.chat_json("system", "user")

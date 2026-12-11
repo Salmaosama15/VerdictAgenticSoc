@@ -166,6 +166,8 @@ class PerceptionOutput:
     audit_trail: list[dict[str, Any]]
     context_refs: list[str] = field(default_factory=list)
     prior_confirmed_techniques: list[str] = field(default_factory=list)
+    clarity_confidence: float = 0.0
+    clarity_components: dict[str, float] = field(default_factory=dict)
 
 
 class EvidenceFetcher(Protocol):

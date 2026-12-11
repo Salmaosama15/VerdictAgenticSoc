@@ -13,7 +13,8 @@ FCIS ASU Graduation Project 2026-2027 (Cybersecurity).
 - `src/verdict/` - source code, one folder per layer
 - `lab/` - Wazuh, CALDERA, GHOSTS configs and attack scenarios
 - `tests/` - unit tests and small sample alerts
-- `docs/` - seminar, proposal, research
+- `docs/` - project references and Layer 1
+  [pipeline](docs/layer1/pipeline.md) and [schema](docs/layer1/normalized_event.md) documentation
 
 ## Quick start
 ```bash

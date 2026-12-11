@@ -26,7 +26,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from verdict.layer1_perception.collector import connect, make_event, query_events, save_events  # noqa: E402
+from verdict.layer1_perception.collector import connect, make_event, query_events, save_events
 
 SOURCE_EVENTS = "normalized"
 SOURCE_GROUPS = "incident_group"

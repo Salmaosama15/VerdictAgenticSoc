@@ -56,6 +56,25 @@ def test_policy_scope_supports_real_collector_contract(run_files):
     assert result['resolved_gaps'] == []
 
 
+def test_accepts_wazuh_alert_rows_but_retrieves_only_raw_wazuh(run_files):
+    with sqlite3.connect(run_files[0]) as conn:
+        conn.execute(
+            "INSERT INTO raw_events VALUES (?, ?, ?, ?, ?)",
+            ('alert-row', 'wazuh_alert', 'host-a', START, '{}'),
+        )
+    update_policy(run_files, lambda policy: policy.update(
+        database_sha256=file_sha256(run_files[0])
+    ))
+
+    scope = load(run_files)
+    collector = EvidenceCollector(scope.store, 'inc-1', ['host-a'], scope.start,
+                                  scope.end, inventory=scope.inventory, planner_budget=0)
+    result = collect(collector)
+
+    assert {row['source'] for row in result['raw_events']} == {'wazuh'}
+    assert 'alert-row' not in {row['event_id'] for row in result['raw_events']}
+
+
 def test_reject_wrong_run(run_files):
     update_policy(run_files, lambda value: value.update(run_id='other-run'))
     with pytest.raises(ValueError, match='Run policy'):

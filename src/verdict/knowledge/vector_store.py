@@ -1,6 +1,7 @@
 import os
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import chromadb
 
@@ -18,6 +19,14 @@ class VectorStore:
         self.lab = self.db.get_or_create_collection("lab_context", metadata=meta)
         self.shared = self.db.get_or_create_collection("shared_store", metadata=meta)
         self._feedback_log = []
+
+    def collection_counts(self) -> dict[str, int]:
+        """Return readiness counts for the three persisted RAG collections."""
+        return {
+            "mitre_attack": self.mitre.count(),
+            "lab_context": self.lab.count(),
+            "shared_store": self.shared.count(),
+        }
 
     @staticmethod
     def upsert(collection, ids, documents, metadatas, batch: int = 500) -> None:
@@ -70,9 +79,10 @@ class VectorStore:
             {str(value).strip().upper() for value in record.confirmed_techniques
              if isinstance(value, str) and str(value).strip()}
         )
+        feedback_id = f"FB:{incident_id}:{uuid4().hex}"
         self.upsert(
             self.shared,
-            [f"FB:{incident_id}"],
+            [feedback_id],
             [(
                 f"Past incident {incident_id}: {record.notes}\n"
                 f"TTPs: {', '.join(techniques)}\n"

@@ -35,3 +35,28 @@ def test_candidate_control_mapper_is_unclear_without_sufficient_evidence():
 
     assert controls[0].clear_to_apply is False
     assert controls[0].confidence <= 0.49
+
+
+def test_candidate_controls_target_only_hosts_with_supporting_events():
+    controls = map_candidate_controls(
+        [TTPMatch(
+            technique_id="T1059",
+            technique_name="Command and Scripting",
+            supporting_event_ids=["evt-a", "evt-b", "evt-c"],
+            confidence=0.9,
+        )],
+        ["host-a", "host-b", "unrelated-host"],
+        evidence_sufficient=True,
+        event_hosts={
+            "evt-a": "Host-A",
+            "evt-b": "host-b",
+            "evt-c": "HOST-A",
+        },
+    )
+
+    assert [(control.target_host, control.control_id) for control in controls] == [
+        ("host-a", "C-T1059-host-a"),
+        ("host-b", "C-T1059-host-b"),
+    ]
+    assert "evt-a, evt-c" in controls[0].rationale
+    assert "evt-b" in controls[1].rationale

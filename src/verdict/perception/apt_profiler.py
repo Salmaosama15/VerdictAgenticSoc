@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from verdict.perception.schemas import (
@@ -34,6 +34,8 @@ class ProfileResult:
     dropped_ungrounded_ttp_count: int = 0
     dropped_ungrounded_event_count: int = 0
     duplicate_event_count: int = 0
+    excluded_noise_support_count: int = 0
+    noise_only_techniques: list[str] = field(default_factory=list)
 
 
 def _extract_host(event: dict[str, Any], default_host: str) -> str:
@@ -102,7 +104,11 @@ def _extract_event_techniques(event: dict[str, Any]) -> list[str]:
 
 def _is_benign_noise(event: dict[str, Any]) -> bool:
     """Detect whether a normalized event was already flagged as benign/noise."""
-    return event.get("is_noise") is True or event.get("is_benign") is True
+    return (
+        event.get("is_noise") is True
+        or event.get("is_benign") is True
+        or event.get("is_benign_noise") is True
+    )
 
 
 def _safe_confidence(raw_val: Any, default: float = 0.7) -> float:
@@ -127,6 +133,7 @@ def build_profile(
     ttp_hints: list[dict[str, Any] | str] | None = None,
     default_host: str = "unknown-host",
     strict_technique_grounding: bool = False,
+    allow_noise_grounding: bool = False,
 ) -> ProfileResult:
     """
     Build a chronological attack timeline and event-grounded TTP matches.
@@ -135,10 +142,15 @@ def build_profile(
     - Counts duplicate event IDs separately (first occurrence wins).
     - When `strict_technique_grounding=True`, requires supporting events to carry the
       matching technique ID (or fallback to verified events tagged with that technique).
+    - Noise-flagged events stay in the timeline but cannot support TTP matches unless
+      `allow_noise_grounding=True`.
     - Hints for the same technique are MERGED: supporting event IDs are unioned (order preserved),
       the first grounded hint supplies name/tactic, and confidence is the maximum seen.
       A hint that grounds nothing is dropped and counted.
     """
+    if type(allow_noise_grounding) is not bool:
+        raise TypeError("allow_noise_grounding must be a bool")
+
     verified_events: dict[str, dict[str, Any]] = {}
     timeline: list[TimelineEntry] = []
     dropped_events = 0
@@ -195,6 +207,8 @@ def build_profile(
     # technique_id -> accumulated match data (insertion order == first grounded hint order)
     merged: dict[str, dict[str, Any]] = {}
     dropped_ttps = 0
+    excluded_noise_supports: set[tuple[str, str]] = set()
+    noise_only_techniques: list[str] = []
 
     for hint in ttp_hints or []:
         if isinstance(hint, str):
@@ -245,6 +259,9 @@ def build_profile(
             if ev is None:
                 dropped_events += 1
                 continue
+            if _is_benign_noise(ev) and not allow_noise_grounding:
+                excluded_noise_supports.add((tech_id, eid))
+                continue
             if strict_technique_grounding and tech_id not in _extract_event_techniques(ev):
                 dropped_events += 1
                 continue
@@ -252,6 +269,11 @@ def build_profile(
 
         if not grounded_ids:
             dropped_ttps += 1
+            if (
+                any(noise_technique == tech_id for noise_technique, _ in excluded_noise_supports)
+                and tech_id not in noise_only_techniques
+            ):
+                noise_only_techniques.append(tech_id)
             continue
 
         entry = merged.get(tech_id)
@@ -287,4 +309,6 @@ def build_profile(
         dropped_ungrounded_ttp_count=dropped_ttps,
         dropped_ungrounded_event_count=dropped_events,
         duplicate_event_count=duplicate_events,
+        excluded_noise_support_count=len(excluded_noise_supports),
+        noise_only_techniques=noise_only_techniques,
     )

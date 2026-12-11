@@ -117,6 +117,7 @@ def load_prior_confirmed_techniques(
     fallback_feedback: list[FeedbackRecord] | None = None,
     incident_id: str | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    on_read: Callable[[str, int, str | None], None] | None = None,
 ) -> list[str]:
     """
     Read previously confirmed techniques from the Shared store reader (if any) and from locally
@@ -132,8 +133,15 @@ def load_prior_confirmed_techniques(
 
     if shared_store is not None and hasattr(shared_store, "get_confirmed_techniques"):
         try:
-            _normalize_techniques(shared_store.get_confirmed_techniques(incident_id=incident_id), techniques)  # type: ignore[union-attr]
+            _normalize_techniques(
+                shared_store.get_confirmed_techniques(incident_id=incident_id),  # type: ignore[union-attr]
+                techniques,
+            )
+            if on_read is not None:
+                on_read("success", len(techniques), None)
         except Exception as exc:  # noqa: BLE001 - reader is an external dependency
+            if on_read is not None:
+                on_read("error", 0, type(exc).__name__)
             if on_error is not None:
                 on_error(exc)
             techniques = []

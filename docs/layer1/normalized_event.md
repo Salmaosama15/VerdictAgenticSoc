@@ -1,56 +1,49 @@
-# Layer 1 — NormalizedEvent and IncidentGroup Schema
+# Layer 1 normalized event and incident group
 
-*Draft for issue #5. Posted for team review before noise rules are finalized.*
+Stage A normalizes raw Perception telemetry into `NormalizedEvent` records, marks
+noise without deleting records, and groups timestamped, non-noise events into
+`IncidentGroup` objects. `run_pipeline()` uses entity-based grouping.
 
 ## NormalizedEvent
 
 | Field | Type | Meaning |
 |---|---|---|
-| `event_id` | str | The Wazuh event id, or a SHA-256-based fallback (traceability) |
-| `ts` | str \| None | UTC timestamp, ISO 8601 |
-| `host` | str \| None | Endpoint alias (e.g. `win-victim-01`) |
-| `source_type` | str | `wazuh_sysmon` \| `wazuh_security` \| `wazuh_powershell` \| `suricata` \| `unknown` |
-| `event_kind` | str | `process_create` \| `network_connection` \| `script_block` \| `flow` \| `dns` \| `alert` \| `stats` \| `unknown` |
-| `process_name`, `process_id` | str/int \| None | Process; PID always an integer (hex strings like `0x1df4` are converted) |
-| `parent_process_name`, `parent_process_id` | str/int \| None | Parent process |
-| `command_line` | str \| None | Full command line or PowerShell script block text |
-| `user` | str \| None | Account, lowercased, domain prefix stripped |
-| `src_ip`, `src_port`, `dest_ip`, `dest_port`, `protocol` | \| None | Network fields (Suricata) |
-| `rule_id`, `rule_description`, `rule_level`, `mitre_ids` | \| None | Wazuh rule data when present |
-| `is_noise`, `noise_reason` | bool, str \| None | Set by noise rules; never deletes the event |
-| `raw_ref` | str \| None | Pointer back to the raw event's own id |
+| `event_id` | `str` | Unique normalized ID; repeated source IDs receive a deterministic suffix. |
+| `raw_ref` | `str \| None` | Original source ID used to trace the normalized event. |
+| `ts` | `str \| None` | UTC ISO-8601 timestamp; missing or invalid values are not grouped. |
+| `normalization_error` | `str \| None` | `missing_timestamp`, `invalid_timestamp`, or `normalization_failed:<type>` when normalization cannot produce a complete record. |
+| `host` | `str \| None` | Endpoint name from the source event. |
+| `source_type` | `str` | For example `wazuh_sysmon`, `wazuh_security`, `wazuh_powershell`, `suricata`, or `unknown`. |
+| `event_kind` | `str` | Normalized activity category such as `process_create`, `network_connection`, `logon`, `dns_query`, or `unknown`. |
+| Process fields | Optional strings/integers | Process, parent, target process, IDs, and command line where available. |
+| Network fields | Optional strings/integers | Source/destination addresses and ports, plus protocol. |
+| Rule fields | Optional values | Rule ID, description, severity, and ATT&CK IDs from telemetry. |
+| `is_noise` / `noise_reason` | `bool` / `str \| None` | Noise classification; the record remains available for timeline and audit. |
+
+`run_pipeline(events)` retains the historical `(normalized, groups)` return.
+Use `run_pipeline(events, include_stats=True)` to receive a third `IngestStats`
+value with input, normalization, timestamp, duplicate-ID, noise, and group
+counts. The integrated orchestrator also reports raw-load rejection counts.
 
 ## IncidentGroup
 
 | Field | Type | Meaning |
 |---|---|---|
-| `group_id` | str | Hash of its member event ids |
-| `hosts` | list[str] | Hosts involved |
-| `start_ts`, `end_ts` | str | Window covered |
-| `event_ids` | list[str] | Member NormalizedEvent ids |
-| `shared_entities` | dict | `{"users": [...], "ips": [...]}` |
-| `group_reason` | str | Which linking rule(s) applied |
-| `counts` | dict | e.g. `{"event_count": N}` |
-| `nearby_noise_event_ids` | list[str] | Noise events in the same window, kept for audit |
+| `group_id` | `str` | Stable ID derived from member event IDs. |
+| `hosts` | `list[str]` | Hosts represented by grouped events. |
+| `start_ts` / `end_ts` | `str \| None` | First and last timestamps in the group. |
+| `event_ids` | `list[str]` | IDs of valid, non-noise member events. |
+| `shared_entities` | `dict` | Shared users or network entities used for correlation. |
+| `group_reason` / `counts` | `str` / `dict` | Grouping explanation and event counts. |
+| `nearby_noise_event_ids` | `list[str]` | Noise IDs retained for audit, not treated as group evidence. |
 
-## Design choices (change these in code if the team disagrees)
+## Noise and safety behavior
 
-- `MITRE_WINDOW_SECONDS = 60` — any event within 60s of a MITRE-tagged alert is protected from noise flagging.
-- `GROUP_TIME_GAP_SECONDS = 300` (5 minutes) — same-host events within this gap link into one group.
-- Safety override runs **before** noise rules and always wins: encoded PowerShell, external-IP traffic, LSASS access, or proximity to a MITRE-tagged event all protect an event from ever being flagged as noise, regardless of what noise rules say.
-- CALDERA (`caldera` source type) is intentionally **not** normalized by this pipeline. Ground truth is read only inside tests, to verify attack events are never flagged as noise.
-- "External IP" currently excludes `10.0.0.0/8`, `192.168.0.0/16`, `127.0.0.0/8`, `172.16.0.0/12`, and `100.64.0.0/10` (Tailscale's CGNAT range) as internal. Revisit this list once the team's actual network layout is confirmed.
-
-
-## Changes in this PR
-- NormalizedEvent: new optional field `target_process_name` (Sysmon 8/10 target image).
-- event_kind now also: dns_query, registry_event, file_create, image_load,
-  create_remote_thread, process_access, logon, special_privileges,
-  credential_read, group_enumeration.
-- event_id is made unique (Wazuh ids repeat); raw_ref keeps the original.
-- Safety override: HARD (encoded PowerShell, external IP, LSASS) never flaggable;
-  SOFT (near MITRE alert) flaggable only by rules with override_soft_protection: true.
-- Noise rule `ghosts_lineage`: flags GHOSTS processes and descendants by process
-  instance (pid + start time) so reused PIDs cannot leak the flag.
-- group_events(mode="time"|"entity"): "time" is the original behaviour (default);
-  "entity" groups by process tree and shared entities, and run_pipeline uses it.
+- Safety protection runs before noise rules. Hard-protected signals include
+  encoded PowerShell, external-IP traffic, and LSASS access.
+- Near-MITRE protection is soft: only rules explicitly configured to override
+  soft protection may still flag an event.
+- `MITRE_PROTECTION_MIN_LEVEL` controls which tagged alerts anchor that window.
+- The integrated `run_pipeline()` groups by process lineage and shared entities;
+  the legacy `group_events(mode="time")` option remains available to callers.
+- CALDERA ground truth is not loaded by the production pipeline.
